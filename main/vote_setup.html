@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>共选云投 · 投票器联网入场</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #f2f2f7; color: #1d1d1f; font: 16px/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif; -webkit-font-smoothing: antialiased; }
+    main { width: min(100%, 440px); margin: 0 auto; padding: 32px 20px 44px; }
+    h1 { font-size: 28px; font-weight: 600; letter-spacing: -.02em; margin: 0 0 6px; }
+    p { margin: 0 0 22px; color: #6e6e73; font-size: 14px; }
+    label { display: block; font-size: 13px; font-weight: 500; color: #1d1d1f; }
+    form, #rooms { padding: 22px; border-radius: 20px; background: #fff; box-shadow: 0 2px 12px rgba(0,0,0,.04), 0 0 0 .5px rgba(0,0,0,.06); }
+    input, select, button { font: inherit; }
+    input, select { display: block; width: 100%; border: 1px solid rgba(0,0,0,.12); background-color: #f5f5f7; color: #1d1d1f; border-radius: 12px; padding: 11px 13px; margin: 6px 0 16px; outline: none; }
+    select { appearance: none; -webkit-appearance: none; padding-right: 34px; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8' fill='none'%3E%3Cpath d='M1.5 1.75L6 6.25L10.5 1.75' stroke='%236e6e73' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"); background-repeat: no-repeat; background-position: right 13px center; }
+    input:focus, select:focus { background-color: #fff; border-color: #0071e3; box-shadow: 0 0 0 3.5px rgba(0,113,227,.2); }
+    button { cursor: pointer; border: 0; background: #0071e3; color: #fff; padding: 12px 18px; border-radius: 980px; font-weight: 500; }
+    #submit, #rooms button { width: 100%; margin-top: 10px; }
+    #refresh { color: #0071e3; background: transparent; padding: 0; font-size: 13px; border-radius: 0; }
+    .row { display: flex; align-items: baseline; justify-content: space-between; }
+    small { color: #6e6e73; font-size: 13px; display: block; margin-top: 8px; }
+    #status { margin: 16px 0; padding: 13px 16px; border-radius: 14px; background: rgba(0,113,227,.09); color: #005bb5; font-size: 13.5px; }
+    button:disabled { opacity: .45; cursor: wait; }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body><main>
+  <h1>共选云投 · 联网入场</h1>
+  <p>连上任意可上网的 2.4 GHz Wi-Fi 或手机热点，随时随地参与云端投票。</p>
+  <form id="form">
+    <div class="row"><label for="wifi">无线网络（2.4 GHz）</label><button id="refresh" type="button">刷新列表</button></div>
+    <select id="wifi" required><option value="">正在查找附近网络…</option><option value="manual">手动输入网络名</option></select>
+    <div id="manual-name" hidden><label for="ssid">Wi-Fi 名称</label><input id="ssid" maxlength="32" autocomplete="off"></div>
+    <div id="password-row"><label for="password">Wi-Fi 密码</label><input id="password" type="password" maxlength="63" autocomplete="off"></div>
+    <label for="server">云端主持台地址</label>
+    <input id="server" required maxlength="95" autocomplete="off" autocapitalize="none" placeholder="例如 vote.example.com 或 xxx.workers.dev">
+    <label for="code">六位入场码</label>
+    <input id="code" required inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="off" placeholder="见手机云端主持台">
+    <button id="submit" type="submit">连接并入场</button>
+  </form>
+  <p id="status" role="status" aria-live="polite">连接成功后，投票器会记住当前网络与云端地址。</p>
+  <section id="rooms" hidden><strong>选择主持台编号</strong><div id="choices"></div></section>
+  <small>如手机提示设备热点无法上网，请选择「保持连接」。</small>
+</main>
+<script>
+  const $ = id => document.getElementById(id);
+  let networks = [], busy = false, finished = false, submitting = false, scans = 0;
+  let activeScan = 0, lastChoices = "", savedSsid = "", savedServer = "", wifiTouched = false, serverTouched = false;
+  $("server").oninput = () => { serverTouched = true; };
+  function normalizeServer(raw) {
+    let s = raw.trim();
+    if (!s) return "";
+    if (/^https?:\/\//i.test(s)) {
+      s = s.replace(/^https:\/\//i, "wss://").replace(/^http:\/\//i, "ws://");
+      s = s.replace(/\/+$/, "");
+      if (!s.endsWith("/ws")) s += "/ws";
+      return s;
+    }
+    if (/^wss?:\/\//i.test(s)) {
+      s = s.replace(/\/+$/, "");
+      if (!s.endsWith("/ws")) s += "/ws";
+      return s;
+    }
+    if (/^[\d.]+(:\d+)?$/.test(s)) return "ws://" + s + (s.includes(":") ? "" : ":8765") + "/ws";
+    s = s.replace(/\/+$/, "");
+    if (s.endsWith("/ws")) return "wss://" + s;
+    return "wss://" + s + "/ws";
+  }
+  function chosen() {
+    const value = $("wifi").value;
+    return value !== "" && value !== "manual" && value !== "keep" ? networks[Number(value)] : null;
+  }
+  function fields() {
+    const val = $("wifi").value, keep = val === "keep", manual = val === "manual", open = chosen()?.open;
+    $("manual-name").hidden = !manual;
+    $("ssid").required = manual;
+    $("password-row").hidden = keep || !!open;
+    $("password").required = !keep && !!chosen() && !open;
+    $("password").minLength = $("password").required ? 8 : 0;
+    $("refresh").disabled = busy || submitting;
+    $("submit").disabled = busy || submitting || finished;
+  }
+  function rebuildWifiOptions(scanning) {
+    const prevVal = $("wifi").value, previous = chosen()?.ssid;
+    const opts = [];
+    if (savedSsid) opts.push(new Option("沿用当前网络：" + savedSsid, "keep"));
+    opts.push(new Option(scanning ? "正在查找附近网络…" : "请选择 2.4 GHz Wi-Fi", ""));
+    networks.forEach((n, i) => opts.push(new Option(n.ssid + (n.open ? "（开放）" : ""), String(i))));
+    opts.push(new Option("手动输入网络名", "manual"));
+    $("wifi").replaceChildren(...opts);
+    if (prevVal === "manual") $("wifi").value = "manual";
+    else if (prevVal === "keep" && savedSsid) $("wifi").value = "keep";
+    else if (previous) {
+      const i = networks.findIndex(n => n.ssid === previous);
+      if (i >= 0) $("wifi").value = String(i);
+    } else if (savedSsid && !wifiTouched) $("wifi").value = "keep";
+    else if (!networks.length && !scanning && !savedSsid) $("wifi").value = "manual";
+    fields();
+  }
+  $("wifi").onchange = () => { wifiTouched = true; fields(); };
+  async function scan(refresh, generation) {
+    try {
+      const r = await fetch("/networks" + (refresh ? "?refresh=1" : ""), {cache:"no-store"});
+      if (!r.ok) throw Error();
+      const data = await r.json();
+      if (generation !== activeScan) return;
+      networks = data.networks;
+      rebuildWifiOptions(data.scanning);
+      if (data.scanning && scans++ < 10) setTimeout(() => scan(false, generation), 800);
+    } catch {
+      if (generation === activeScan && !networks.length && !savedSsid) $("wifi").value = "manual";
+    }
+    fields();
+  }
+  $("refresh").onclick = () => { scans = 0; scan(true, ++activeScan); };
+  async function submit(data) {
+    submitting = true; fields();
+    try {
+      const r = await fetch("/config", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(data)});
+      $("status").textContent = await r.text();
+      if (r.ok) { busy = true; $("rooms").hidden = true; lastChoices = ""; }
+    } catch { $("status").textContent = "连接暂时中断，请保持连接投票器热点。"; }
+    finally { submitting = false; fields(); }
+  }
+  $("form").onsubmit = event => {
+    event.preventDefault();
+    if (busy || submitting || finished) return;
+    let server = normalizeServer($("server").value);
+    if ($("wifi").value === "keep" && savedSsid) {
+      submit({keep_wifi:true, code:$("code").value.trim(), server});
+      return;
+    }
+    const n = chosen();
+    const name = n ? n.ssid : $("ssid").value;
+    if (new TextEncoder().encode(name).length > 32) {
+      $("status").textContent = "网络名称超过 32 字节"; return;
+    }
+    submit({ssid:name, password:n?.open ? "" : $("password").value, code:$("code").value.trim(), server});
+  };
+  async function poll() {
+    try {
+      const r = await fetch("/status", {cache:"no-store"});
+      if (!r.ok) throw Error();
+      const s = await r.json();
+      if (typeof s.saved_ssid === "string" && s.saved_ssid && s.saved_ssid !== savedSsid) {
+        savedSsid = s.saved_ssid;
+        rebuildWifiOptions(false);
+      }
+      if (typeof s.saved_server === "string" && s.saved_server && s.saved_server !== savedServer) {
+        savedServer = s.saved_server;
+        if (!serverTouched && !$("server").value) {
+          $("server").value = savedServer;
+        }
+      }
+      if (!submitting) {
+        busy = s.busy;
+        if (s.status !== 0) $("status").textContent = s.message;
+        const ids = s.hosts || [];
+        if (lastChoices !== ids.join(",")) {
+          lastChoices = ids.join(",");
+          $("choices").replaceChildren(...ids.map(id => {
+            const button = document.createElement("button");
+            button.type = "button"; button.textContent = "主持台 " + id.slice(-8).toUpperCase();
+            button.onclick = () => { if (!busy && !submitting) submit({host_id:id}); };
+            return button;
+          }));
+        }
+        $("rooms").hidden = !ids.length;
+        finished = s.status === 2;
+        if (finished) $("status").textContent = "入场成功。手机可以切回原网络，投票器将自动连接云端。";
+        fields();
+      }
+    } catch { if (busy) $("status").textContent = "网络正在切换，请保持连接设备热点，并留意投票器屏幕。"; }
+    if (!finished) setTimeout(poll, 1000);
+  }
+  scan(false, ++activeScan); poll();
+</script></body></html>

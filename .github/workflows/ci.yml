@@ -1,0 +1,38 @@
+name: Cloud Voting CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+jobs:
+  cloud-worker-and-static:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: cloudflare/package-lock.json
+      - name: Check Chinese font coverage and firmware tools
+        run: |
+          python3 tools/gen_vote_font.py check
+          PYTHONDONTWRITEBYTECODE=1 python3 tests/test_verify_firmware.py
+          PYTHONDONTWRITEBYTECODE=1 python3 tests/test_archive_firmware.py
+      - name: Run firmware C unit tests (discovery & model)
+        run: |
+          mkdir -p build/vote-tests
+          cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -Imain tests/test_vote_discovery.c main/vote_discovery.c main/vote_portal.c -o build/vote-tests/discovery
+          ./build/vote-tests/discovery
+          cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -Imain tests/test_vote_model.c main/vote_model.c main/vote_settings.c -o build/vote-tests/model
+          ./build/vote-tests/model
+      - name: Install Cloudflare dependencies
+        working-directory: cloudflare
+        run: npm ci
+      - name: Typecheck, test, and dry-run Cloudflare Worker
+        working-directory: cloudflare
+        run: |
+          npm run typecheck
+          npm test
+          npm run deploy:dry-run
