@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import type {
+  ActiveRosterState,
   DeviceSnapshot,
   DeviceStatus,
   HostStateResponse,
@@ -11,6 +12,8 @@ import type {
   PollReportDetail,
   PollReportSummary,
   ReportQuestion,
+  RosterConfig,
+  RosterMode,
   SessionContext,
   SocketAttachment,
 } from "./types.js";
@@ -51,6 +54,11 @@ interface PollRow {
   mode: PollMode;
   correct_choice: number | null;
   history_deleted: number;
+  roster_mode: RosterMode;
+  roster_devices: string;
+  roster_allow_late: number;
+  roster_eligible: string | null;
+  excluded_see_results: number;
   [key: string]: SqlStorageValue;
 }
 
@@ -65,11 +73,16 @@ interface RoomRow {
   device_limit: number;
   device_aliases: string;
   shown_result: string | null;
+  roster_mode: RosterMode;
+  roster_devices: string;
+  roster_allow_late: number;
+  excluded_see_results: number;
   created_at_ms: number;
   [key: string]: SqlStorageValue;
 }
 
 const DEFAULT_ROOM_ID = "default";
+const ROSTER_MODES = new Set<RosterMode>(["all", "selected", "exclude"]);
 const DEVICE_ID_RE = /^[0-9a-f]{12}$/;
 const HEX16_RE = /^[0-9a-f]{16}$/;
 const JOIN_CODE_RE = /^[0-9]{4}$/;
@@ -129,6 +142,10 @@ export class VotingRoom extends DurableObject<Env> {
         device_limit INTEGER NOT NULL DEFAULT ${DEFAULT_DEVICE_LIMIT},
         device_aliases TEXT NOT NULL DEFAULT '{}',
         shown_result TEXT,
+        roster_mode TEXT NOT NULL DEFAULT 'all',
+        roster_devices TEXT NOT NULL DEFAULT '[]',
+        roster_allow_late INTEGER NOT NULL DEFAULT 1,
+        excluded_see_results INTEGER NOT NULL DEFAULT 1,
         created_at_ms INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS email_otps (
@@ -218,7 +235,24 @@ export class VotingRoom extends DurableObject<Env> {
       `);
     }
 
-    // polls：增加 room_id 字段
+    // rooms：幂等补充参与设备名单配置列
+    {
+      const roomCols = this.tableColumns("rooms");
+      if (!roomCols.has("roster_mode")) {
+        this.sql.exec(`ALTER TABLE rooms ADD COLUMN roster_mode TEXT NOT NULL DEFAULT 'all';`);
+      }
+      if (!roomCols.has("roster_devices")) {
+        this.sql.exec(`ALTER TABLE rooms ADD COLUMN roster_devices TEXT NOT NULL DEFAULT '[]';`);
+      }
+      if (!roomCols.has("roster_allow_late")) {
+        this.sql.exec(`ALTER TABLE rooms ADD COLUMN roster_allow_late INTEGER NOT NULL DEFAULT 1;`);
+      }
+      if (!roomCols.has("excluded_see_results")) {
+        this.sql.exec(`ALTER TABLE rooms ADD COLUMN excluded_see_results INTEGER NOT NULL DEFAULT 1;`);
+      }
+    }
+
+    // polls：增加 room_id 与冻结参与名单字段
     if (!this.tableExists("polls")) {
       this.sql.exec(`
         CREATE TABLE polls (
@@ -232,14 +266,37 @@ export class VotingRoom extends DurableObject<Env> {
           batch_id TEXT NOT NULL,
           mode TEXT NOT NULL DEFAULT 'single',
           correct_choice INTEGER,
-          history_deleted INTEGER NOT NULL DEFAULT 0
+          history_deleted INTEGER NOT NULL DEFAULT 0,
+          roster_mode TEXT NOT NULL DEFAULT 'all',
+          roster_devices TEXT NOT NULL DEFAULT '[]',
+          roster_allow_late INTEGER NOT NULL DEFAULT 1,
+          roster_eligible TEXT,
+          excluded_see_results INTEGER NOT NULL DEFAULT 1
         );
       `);
-    } else if (!this.tableColumns("polls").has("room_id")) {
-      this.sql.exec(`ALTER TABLE polls ADD COLUMN room_id TEXT NOT NULL DEFAULT '${DEFAULT_ROOM_ID}';`);
+    } else {
+      const pollCols = this.tableColumns("polls");
+      if (!pollCols.has("room_id")) {
+        this.sql.exec(`ALTER TABLE polls ADD COLUMN room_id TEXT NOT NULL DEFAULT '${DEFAULT_ROOM_ID}';`);
+      }
+      if (!pollCols.has("roster_mode")) {
+        this.sql.exec(`ALTER TABLE polls ADD COLUMN roster_mode TEXT NOT NULL DEFAULT 'all';`);
+      }
+      if (!pollCols.has("roster_devices")) {
+        this.sql.exec(`ALTER TABLE polls ADD COLUMN roster_devices TEXT NOT NULL DEFAULT '[]';`);
+      }
+      if (!pollCols.has("roster_allow_late")) {
+        this.sql.exec(`ALTER TABLE polls ADD COLUMN roster_allow_late INTEGER NOT NULL DEFAULT 1;`);
+      }
+      if (!pollCols.has("roster_eligible")) {
+        this.sql.exec(`ALTER TABLE polls ADD COLUMN roster_eligible TEXT;`);
+      }
+      if (!pollCols.has("excluded_see_results")) {
+        this.sql.exec(`ALTER TABLE polls ADD COLUMN excluded_see_results INTEGER NOT NULL DEFAULT 1;`);
+      }
     }
 
-    // poll_reports：增加 room_id 字段
+    // poll_reports：增加 room_id 与 roster_summary 字段
     if (!this.tableExists("poll_reports")) {
       this.sql.exec(`
         CREATE TABLE poll_reports (
@@ -251,11 +308,18 @@ export class VotingRoom extends DurableObject<Env> {
           question_count INTEGER NOT NULL,
           participants INTEGER NOT NULL,
           total_votes INTEGER NOT NULL,
+          roster_summary TEXT NOT NULL DEFAULT '',
           questions TEXT NOT NULL
         );
       `);
-    } else if (!this.tableColumns("poll_reports").has("room_id")) {
-      this.sql.exec(`ALTER TABLE poll_reports ADD COLUMN room_id TEXT NOT NULL DEFAULT '${DEFAULT_ROOM_ID}';`);
+    } else {
+      const reportCols = this.tableColumns("poll_reports");
+      if (!reportCols.has("room_id")) {
+        this.sql.exec(`ALTER TABLE poll_reports ADD COLUMN room_id TEXT NOT NULL DEFAULT '${DEFAULT_ROOM_ID}';`);
+      }
+      if (!reportCols.has("roster_summary")) {
+        this.sql.exec(`ALTER TABLE poll_reports ADD COLUMN roster_summary TEXT NOT NULL DEFAULT '';`);
+      }
     }
 
     // sessions：增加 room_id / user_id / email 字段
@@ -411,6 +475,116 @@ export class VotingRoom extends DurableObject<Env> {
     }
   }
 
+  private parseDeviceIdList(raw: string | null | undefined): string[] {
+    if (!raw) return [];
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return [];
+      const seen = new Set<string>();
+      const out: string[] = [];
+      for (const item of parsed) {
+        if (typeof item === "string" && DEVICE_ID_RE.test(item) && !seen.has(item)) {
+          seen.add(item);
+          out.push(item);
+        }
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  }
+
+  private normalizeRosterMode(raw: unknown): RosterMode {
+    if (typeof raw === "string" && ROSTER_MODES.has(raw as RosterMode)) {
+      return raw as RosterMode;
+    }
+    return "all";
+  }
+
+  private isDeviceEligibleForBatch(batch: PollRow, deviceId: string): boolean {
+    const mode = this.normalizeRosterMode(batch.roster_mode);
+    if (mode === "all") return true;
+    const listed = new Set(this.parseDeviceIdList(batch.roster_devices));
+    if (mode === "selected") {
+      return listed.has(deviceId);
+    }
+    // mode === "exclude"
+    if (listed.has(deviceId)) return false;
+    if (!batch.roster_allow_late && batch.roster_eligible !== null) {
+      const snapshot = new Set(this.parseDeviceIdList(batch.roster_eligible));
+      return snapshot.has(deviceId);
+    }
+    return true;
+  }
+
+  private formatRosterSummary(
+    mode: RosterMode,
+    deviceIds: string[],
+    allowLate: boolean,
+    eligibleSnapshot: string[] | null,
+  ): string {
+    if (mode === "all") return "全员参与";
+    if (mode === "selected") {
+      return `仅选中 ${deviceIds.length} 台参与`;
+    }
+    if (!allowLate && eligibleSnapshot !== null) {
+      return deviceIds.length > 0
+        ? `排除 ${deviceIds.length} 台 · 锁定 ${eligibleSnapshot.length} 台参与`
+        : `锁定 ${eligibleSnapshot.length} 台参与`;
+    }
+    return deviceIds.length > 0 ? `排除 ${deviceIds.length} 台（其余参与）` : "全员参与";
+  }
+
+  private buildActiveRosterState(
+    batch: PollRow,
+    allDeviceIds: string[],
+    onlineSet: Set<string>,
+    readonlyStage: boolean,
+  ): ActiveRosterState {
+    const mode = this.normalizeRosterMode(batch.roster_mode);
+    const deviceIds = this.parseDeviceIdList(batch.roster_devices);
+    const allowLate = mode === "all" ? true : mode === "selected" ? false : Boolean(batch.roster_allow_late);
+    const excludedSeeResults = batch.excluded_see_results !== 0;
+    const eligibleSnapshot = batch.roster_eligible !== null ? this.parseDeviceIdList(batch.roster_eligible) : null;
+
+    let eligibleTotal = 0;
+    let eligibleOnline = 0;
+    let excludedCount = 0;
+
+    if (mode === "selected" || (mode === "exclude" && !allowLate && eligibleSnapshot !== null)) {
+      const frozen = mode === "selected" ? deviceIds : eligibleSnapshot!;
+      const frozenSet = new Set(frozen);
+      eligibleTotal = frozen.length;
+      for (const id of onlineSet) {
+        if (frozenSet.has(id)) eligibleOnline += 1;
+      }
+      for (const id of allDeviceIds) {
+        if (!frozenSet.has(id)) excludedCount += 1;
+      }
+    } else {
+      for (const id of allDeviceIds) {
+        if (this.isDeviceEligibleForBatch(batch, id)) {
+          eligibleTotal += 1;
+          if (onlineSet.has(id)) eligibleOnline += 1;
+        } else {
+          excludedCount += 1;
+        }
+      }
+    }
+
+    return {
+      mode,
+      locked: batch.phase !== "published",
+      device_ids: readonlyStage ? [] : deviceIds,
+      allow_late_join: allowLate,
+      excluded_see_results: excludedSeeResults,
+      eligible_total: eligibleTotal,
+      eligible_online: eligibleOnline,
+      excluded_count: excludedCount,
+      summary: this.formatRosterSummary(mode, deviceIds, allowLate, eligibleSnapshot),
+    };
+  }
+
   private readRateBucket(bucket: string, windowMs: number, now: number): number[] {
     const row = this.sql
       .exec<{ timestamps: string }>("SELECT timestamps FROM rate_limits WHERE bucket = ?", bucket)
@@ -507,9 +681,14 @@ export class VotingRoom extends DurableObject<Env> {
       .toArray()[0];
     const participants = participantRow ? participantRow.count : 0;
     const totalVotes = questions.reduce((sum, q) => sum + q.total, 0);
+    const mode = this.normalizeRosterMode(batch.roster_mode);
+    const rosterIds = this.parseDeviceIdList(batch.roster_devices);
+    const allowLate = mode === "all" ? true : mode === "selected" ? false : Boolean(batch.roster_allow_late);
+    const eligibleSnapshot = batch.roster_eligible !== null ? this.parseDeviceIdList(batch.roster_eligible) : null;
+    const rosterSummary = this.formatRosterSummary(mode, rosterIds, allowLate, eligibleSnapshot);
     this.sql.exec(
-      `INSERT INTO poll_reports(batch_id, room_id, title, started_at_ms, ended_at_ms, question_count, participants, total_votes, questions)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO poll_reports(batch_id, room_id, title, started_at_ms, ended_at_ms, question_count, participants, total_votes, roster_summary, questions)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       batch.id,
       roomId,
       batch.title,
@@ -518,6 +697,7 @@ export class VotingRoom extends DurableObject<Env> {
       questions.length,
       participants,
       totalVotes,
+      rosterSummary,
       JSON.stringify(questions),
     );
   }
@@ -592,13 +772,22 @@ export class VotingRoom extends DurableObject<Env> {
     const state: DeviceSnapshot = { v: 1, type: "state", poll: null };
     if (!batch) return state;
 
+    const eligible = this.isDeviceEligibleForBatch(batch, deviceId);
+    const published = batch.phase === "published";
+    if (!eligible) {
+      if (!published || batch.excluded_see_results === 0) {
+        state.standby_reason = "excluded";
+        return state;
+      }
+      state.standby_reason = "observer";
+    }
+
     const rows = this.sql
       .exec<PollRow>("SELECT * FROM polls WHERE room_id = ? AND batch_id = ? ORDER BY rowid", roomId, batch.id)
       .toArray();
     if (rows.length === 0) return state;
 
     const room = this.getRoom(roomId);
-    const published = batch.phase === "published";
     let shown: string | null = null;
     if (published && rows.length > 1) {
       const savedShown = room?.shown_result ?? null;
@@ -731,17 +920,22 @@ export class VotingRoom extends DurableObject<Env> {
     }
   }
 
-  private broadcastToRoom(roomId: string): number {
+  private broadcastToRoom(roomId: string): { sent: number; eligibleSent: number } {
     let sent = 0;
+    let eligibleSent = 0;
+    const latest = this.latestBatch(roomId);
     for (const ws of this.ctx.getWebSockets()) {
       const att = this.getAttachment(ws);
       if (att.authed && att.deviceId && att.roomId === roomId) {
         if (this.sendDeviceState(ws, att)) {
           sent += 1;
+          if (!latest || this.isDeviceEligibleForBatch(latest, att.deviceId)) {
+            eligibleSent += 1;
+          }
         }
       }
     }
-    return sent;
+    return { sent, eligibleSent };
   }
 
   // ==================== Alarm（多房间定时截止调度） ====================
@@ -866,6 +1060,9 @@ export class VotingRoom extends DurableObject<Env> {
             .toArray()[0]
         ) {
           throw new ValidationError("请等待主持人公布本组结果");
+        }
+        if (!this.isDeviceEligibleForBatch(batch, att.deviceId!) && batch.excluded_see_results === 0) {
+          throw new ValidationError("本轮未安排此设备查看结果");
         }
         att.viewedId = requested;
         this.setAttachment(ws, att);
@@ -1061,8 +1258,11 @@ export class VotingRoom extends DurableObject<Env> {
             )
             .toArray()[0] ?? null;
       }
-      if (!poll) {
+      if (!poll || !batch) {
         throw new ValidationError("题目已变更，本次提交未计票");
+      }
+      if (!this.isDeviceEligibleForBatch(batch, deviceId)) {
+        throw new ValidationError("本轮未安排此设备参与，未计票");
       }
       const old = this.sql
         .exec<{ choice: number }>(
@@ -1466,14 +1666,44 @@ export class VotingRoom extends DurableObject<Env> {
     const deviceRows = this.sql
       .exec<{ id: string }>("SELECT id FROM devices WHERE room_id = ? ORDER BY id", roomId)
       .toArray();
+    const allDeviceIds = deviceRows.map((r) => r.id);
+    const registeredSet = new Set(allDeviceIds);
+
+    const roomRosterMode = this.normalizeRosterMode(room.roster_mode);
+    const roomRosterIds = this.parseDeviceIdList(room.roster_devices).filter((id) => registeredSet.has(id));
+    const roomRosterSet = new Set(roomRosterIds);
+    const roomAllowLate = roomRosterMode === "all" ? true : roomRosterMode === "selected" ? false : Boolean(room.roster_allow_late);
+    const roomExcludedSeeResults = room.excluded_see_results !== 0;
+
+    const roster: RosterConfig = {
+      mode: roomRosterMode,
+      device_ids: readonlyStage ? [] : roomRosterIds,
+      allow_late_join: roomAllowLate,
+      excluded_see_results: roomExcludedSeeResults,
+    };
+
+    const activeRoster = batch
+      ? this.buildActiveRosterState(batch, allDeviceIds, onlineSet, readonlyStage)
+      : null;
+    const isRoundLocked = Boolean(batch && batch.phase !== "published");
+
     const devices: DeviceStatus[] = deviceRows.map((row) => {
       const count = answered.get(row.id) ?? 0;
+      const activeEligible = batch ? this.isDeviceEligibleForBatch(batch, row.id) : null;
+      const nextEligible =
+        roomRosterMode === "all"
+          ? true
+          : roomRosterMode === "selected"
+            ? roomRosterSet.has(row.id)
+            : !roomRosterSet.has(row.id);
       return {
         id: row.id,
         online: onlineSet.has(row.id),
         answered: count,
         voted: count === questionCount,
         alias: readonlyStage ? "" : (aliases[row.id] ?? ""),
+        eligible: isRoundLocked ? Boolean(activeEligible) : nextEligible,
+        active_eligible: activeEligible,
       };
     });
 
@@ -1498,10 +1728,13 @@ export class VotingRoom extends DurableObject<Env> {
       supports_history_delete: true,
       supports_open_join: false,
       supports_rotate_join_code: true,
+      supports_roster: true,
       open_join_remaining_ms: 0,
       open_join_until_ms: null,
       history_count: historyCountRow ? historyCountRow.count : 0,
       devices,
+      roster,
+      active_roster: activeRoster,
       cloud_mode: true,
       readonly_stage: readonlyStage,
       ws_url: wsUrl,
@@ -1547,7 +1780,7 @@ export class VotingRoom extends DurableObject<Env> {
     before: number | null,
   ): Promise<{ reports: PollReportSummary[]; next_before: number | null }> {
     const baseQuery = `SELECT rowid AS cursor, batch_id AS id, title, started_at_ms, ended_at_ms,
-                              question_count, participants, total_votes FROM poll_reports`;
+                              question_count, participants, total_votes, roster_summary FROM poll_reports`;
     const rows =
       before !== null
         ? this.sql
@@ -1572,6 +1805,7 @@ export class VotingRoom extends DurableObject<Env> {
       question_count: r.question_count,
       participants: r.participants,
       total_votes: r.total_votes,
+      ...(r.roster_summary ? { roster_summary: r.roster_summary } : {}),
     }));
     return {
       reports,
@@ -1589,10 +1823,11 @@ export class VotingRoom extends DurableObject<Env> {
         question_count: number;
         participants: number;
         total_votes: number;
+        roster_summary: string;
         questions: string;
       }>(
         `SELECT batch_id AS id, title, started_at_ms, ended_at_ms,
-                question_count, participants, total_votes, questions
+                question_count, participants, total_votes, roster_summary, questions
          FROM poll_reports WHERE room_id = ? AND batch_id = ?`,
         roomId,
         batchId,
@@ -1617,6 +1852,7 @@ export class VotingRoom extends DurableObject<Env> {
       question_count: row.question_count,
       participants: row.participants,
       total_votes: row.total_votes,
+      ...(row.roster_summary ? { roster_summary: row.roster_summary } : {}),
       questions,
     };
   }
@@ -1683,6 +1919,8 @@ export class VotingRoom extends DurableObject<Env> {
         this.setAlias(roomId, data.device_id, data.alias ?? "");
       } else if (action === "device_limit") {
         this.setDeviceLimit(roomId, data.limit);
+      } else if (action === "roster_config") {
+        this.setRosterConfig(roomId, data);
       } else if (action === "library_save") {
         this.saveLibraryQuestion(roomId, data);
       } else if (action === "history_delete") {
@@ -1703,9 +1941,9 @@ export class VotingRoom extends DurableObject<Env> {
         await this.syncDeadlineAlarm();
       }
       if (shouldBroadcast) {
-        const pushed = this.broadcastToRoom(roomId);
+        const { eligibleSent } = this.broadcastToRoom(roomId);
         if (action === "create" || action === "create_batch" || action === "append_question") {
-          return { ok: true, pushed_to: pushed };
+          return { ok: true, pushed_to: eligibleSent };
         }
       }
       return { ok: true, ...extra };
@@ -1738,13 +1976,49 @@ export class VotingRoom extends DurableObject<Env> {
       if ("previous_id" in data && data.previous_id !== (poll ? poll.id : null)) {
         throw new ValidationError("当前投票已变更，请刷新后操作");
       }
+      const room = this.requireRoom(roomId);
+      const registeredRows = this.sql
+        .exec<{ id: string }>("SELECT id FROM devices WHERE room_id = ? ORDER BY id", roomId)
+        .toArray();
+      const registeredIds = registeredRows.map((r) => r.id);
+      const registeredSet = new Set(registeredIds);
+
+      const rosterMode = this.normalizeRosterMode(room.roster_mode);
+      const rawRosterIds = this.parseDeviceIdList(room.roster_devices).filter((id) => registeredSet.has(id));
+      let frozenRosterDevices = "[]";
+      let frozenAllowLate = 1;
+      let frozenEligible: string | null = null;
+      const frozenExcludedSeeResults = room.excluded_see_results !== 0 ? 1 : 0;
+
+      if (rosterMode === "selected") {
+        if (rawRosterIds.length === 0) {
+          throw new ValidationError("当前为「选中参与」模式，请至少选中 1 台投票器后再发起投票");
+        }
+        frozenRosterDevices = JSON.stringify(rawRosterIds);
+        frozenAllowLate = 0;
+        frozenEligible = JSON.stringify(rawRosterIds);
+      } else if (rosterMode === "exclude") {
+        frozenRosterDevices = JSON.stringify(rawRosterIds);
+        frozenAllowLate = room.roster_allow_late ? 1 : 0;
+        if (!frozenAllowLate) {
+          const excludedSet = new Set(rawRosterIds);
+          const remaining = registeredIds.filter((id) => !excludedSet.has(id));
+          if (remaining.length === 0) {
+            throw new ValidationError("当前已排除全部设备且锁定名单，请取消排除至少 1 台或开启「允许中途新机加入」");
+          }
+          frozenEligible = JSON.stringify(remaining);
+        }
+      }
+
       const deadline = readDeadline(data, now);
       const batchId = randomHex(8);
       entries.forEach((entry, idx) => {
         const id = idx === 0 ? batchId : randomHex(8);
         this.sql.exec(
-          `INSERT INTO polls (id, room_id, title, options, mode, correct_choice, phase, created, deadline_at_ms, batch_id)
-           VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)`,
+          `INSERT INTO polls (
+             id, room_id, title, options, mode, correct_choice, phase, created, deadline_at_ms, batch_id,
+             roster_mode, roster_devices, roster_allow_late, roster_eligible, excluded_see_results
+           ) VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?)`,
           id,
           roomId,
           entry.title,
@@ -1754,6 +2028,11 @@ export class VotingRoom extends DurableObject<Env> {
           now / 1000,
           deadline,
           batchId,
+          rosterMode,
+          frozenRosterDevices,
+          frozenAllowLate,
+          frozenEligible,
+          frozenExcludedSeeResults,
         );
       });
     });
@@ -1810,8 +2089,10 @@ export class VotingRoom extends DurableObject<Env> {
         throw new ValidationError(`本场已达到 ${MAX_BATCH_POLLS} 题上限`);
       }
       this.sql.exec(
-        `INSERT INTO polls (id, room_id, title, options, mode, correct_choice, phase, created, deadline_at_ms, batch_id)
-         VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)`,
+        `INSERT INTO polls (
+           id, room_id, title, options, mode, correct_choice, phase, created, deadline_at_ms, batch_id,
+           roster_mode, roster_devices, roster_allow_late, roster_eligible, excluded_see_results
+         ) VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?)`,
         questionId,
         roomId,
         entry.title,
@@ -1821,6 +2102,11 @@ export class VotingRoom extends DurableObject<Env> {
         now / 1000,
         batch.deadline_at_ms,
         batch.id,
+        batch.roster_mode,
+        batch.roster_devices,
+        batch.roster_allow_late,
+        batch.roster_eligible,
+        batch.excluded_see_results,
       );
     });
   }
@@ -1900,6 +2186,11 @@ export class VotingRoom extends DurableObject<Env> {
       if (device in mapping) {
         delete mapping[device];
         this.sql.exec("UPDATE rooms SET device_aliases = ? WHERE id = ?", JSON.stringify(mapping), roomId);
+      }
+      const rosterIds = this.parseDeviceIdList(room.roster_devices);
+      if (rosterIds.includes(device)) {
+        const cleanedRoster = rosterIds.filter((id) => id !== device);
+        this.sql.exec("UPDATE rooms SET roster_devices = ? WHERE id = ?", JSON.stringify(cleanedRoster), roomId);
       }
       if (recordKick) {
         this.sql.exec(
@@ -2018,6 +2309,88 @@ export class VotingRoom extends DurableObject<Env> {
         throw new ValidationError(`已有 ${registered} 台设备登记，设备上限不能更低。可先移除离线设备`);
       }
       this.sql.exec("UPDATE rooms SET device_limit = ? WHERE id = ?", limit, roomId);
+    });
+  }
+
+  private setRosterConfig(roomId: string, data: Record<string, unknown>): void {
+    const now = Date.now();
+    this.ensureUpToDate(roomId, now);
+    this.ctx.storage.transactionSync(() => {
+      const batch = this.latestBatch(roomId);
+      if (batch && batch.phase !== "published") {
+        throw new ValidationError("本轮投票进行中，参与名单已锁定；请等待公布结果后再调整下一轮参与设备", 409);
+      }
+
+      const room = this.requireRoom(roomId);
+      let mode: RosterMode = this.normalizeRosterMode(room.roster_mode);
+      if ("mode" in data) {
+        if (typeof data.mode !== "string" || !ROSTER_MODES.has(data.mode as RosterMode)) {
+          throw new ValidationError("参与设备模式无效");
+        }
+        mode = data.mode as RosterMode;
+      }
+
+      const registeredRows = this.sql
+        .exec<{ id: string }>("SELECT id FROM devices WHERE room_id = ?", roomId)
+        .toArray();
+      const registeredSet = new Set(registeredRows.map((r) => r.id));
+
+      let deviceIds = this.parseDeviceIdList(room.roster_devices).filter((id) => registeredSet.has(id));
+      if ("device_ids" in data) {
+        if (!Array.isArray(data.device_ids)) {
+          throw new ValidationError("设备列表格式无效");
+        }
+        const seen = new Set<string>();
+        const nextIds: string[] = [];
+        for (const item of data.device_ids) {
+          if (typeof item !== "string" || !DEVICE_ID_RE.test(item)) {
+            throw new ValidationError("包含无效的设备编号");
+          }
+          if (!registeredSet.has(item)) {
+            throw new ValidationError("列表中包含尚未登记或已移除的设备，请刷新后重试");
+          }
+          if (!seen.has(item)) {
+            seen.add(item);
+            nextIds.push(item);
+          }
+        }
+        deviceIds = nextIds;
+      } else if (mode === "all") {
+        deviceIds = [];
+      }
+
+      if (mode === "all") {
+        deviceIds = [];
+      }
+
+      let allowLate = Boolean(room.roster_allow_late);
+      if ("allow_late_join" in data) {
+        if (typeof data.allow_late_join !== "boolean") {
+          throw new ValidationError("中途加入选项格式无效");
+        }
+        allowLate = data.allow_late_join;
+      }
+      if (mode === "all") allowLate = true;
+      if (mode === "selected") allowLate = false;
+
+      let excludedSeeResults = room.excluded_see_results !== 0;
+      if ("excluded_see_results" in data) {
+        if (typeof data.excluded_see_results !== "boolean") {
+          throw new ValidationError("旁观结果选项格式无效");
+        }
+        excludedSeeResults = data.excluded_see_results;
+      }
+
+      this.sql.exec(
+        `UPDATE rooms
+         SET roster_mode = ?, roster_devices = ?, roster_allow_late = ?, excluded_see_results = ?
+         WHERE id = ?`,
+        mode,
+        JSON.stringify(deviceIds),
+        allowLate ? 1 : 0,
+        excludedSeeResults ? 1 : 0,
+        roomId,
+      );
     });
   }
 

@@ -291,6 +291,7 @@ export function formatReportCsv(report: PollReportDetail): string {
     "投票模式",
     "正确选项",
     "模式统计",
+    "参与范围",
   ]);
   const shared = [
     formatBeijingTimestamp(report.started_at_ms),
@@ -298,6 +299,7 @@ export function formatReportCsv(report: PollReportDetail): string {
     report.participants,
     report.total_votes,
   ];
+  const rosterLabel = report.roster_summary || "全员参与";
   report.questions.forEach((question, qIndex) => {
     const total = question.total;
     const mode = question.mode;
@@ -322,7 +324,7 @@ export function formatReportCsv(report: PollReportDetail): string {
           ? `答对 ${s.correct_count} 人 · 正确率 ${s.correct_pct.toFixed(1)}%`
           : "暂无作答";
     }
-    const extra = [MODE_LABELS[mode], answer, stats];
+    const extra = [MODE_LABELS[mode], answer, stats, rosterLabel];
     question.options.forEach((option, i) => {
       const count = question.counts[i] ?? 0;
       const percent = total > 0 ? (100 * count) / total : 0;

@@ -538,7 +538,9 @@ function historyEntry(report) {
     report.ended_at_ms === null
       ? `发起于 ${beijingTime.format(report.started_at_ms)}`
       : `结束于 ${beijingTime.format(report.ended_at_ms)}`;
-  meta.textContent = `${when} · ${report.question_count} 题 · ${report.participants} 人参与 · ${report.total_votes} 票`;
+  const rosterText =
+    report.roster_summary && report.roster_summary !== "全员参与" ? ` · ${report.roster_summary}` : "";
+  meta.textContent = `${when} · ${report.question_count} 题 · ${report.participants} 人参与 · ${report.total_votes} 票${rosterText}`;
   summary.append(title, meta);
 
   const body = document.createElement("div");
@@ -564,7 +566,9 @@ function historyEntry(report) {
         detail.ended_at_ms === null
           ? "旧版未记录结束时间"
           : "结束于 " + beijingTime.format(detail.ended_at_ms);
-      times.textContent = `北京时间 · 发起于 ${beijingTime.format(detail.started_at_ms)} · ${end}`;
+      const detailRoster =
+        detail.roster_summary && detail.roster_summary !== "全员参与" ? ` · ${detail.roster_summary}` : "";
+      times.textContent = `北京时间 · 发起于 ${beijingTime.format(detail.started_at_ms)} · ${end}${detailRoster}`;
 
       const tools = document.createElement("div");
       tools.className = "history-tool-btns";
@@ -1037,13 +1041,13 @@ async function action(name, body, onError = notice) {
     if ((name === "create" || name === "create_batch") && Number.isInteger(result.pushed_to)) {
       notice(
         result.pushed_to
-          ? `已发起，题目已推送至 ${result.pushed_to} 台在线投票器，可立即作答。`
-          : "已发起，当前没有在线投票器。设备入场后会自动收到题目。",
+          ? `已发起，题目已推送至 ${result.pushed_to} 台在线参与投票器，本轮名单已锁定。`
+          : "已发起，当前没有在线的参与投票器。符合本轮资格的设备入场后会自动收到题目。",
         true,
       );
     } else if (name === "append_question") {
-      notice(`新题已追加，已同步至 ${result.pushed_to} 台在线投票器。`, true);
-    } else if (name !== "alias") {
+      notice(`新题已追加，已同步至 ${result.pushed_to} 台在线参与投票器。`, true);
+    } else if (name !== "alias" && name !== "roster_config") {
       notice();
     }
     await refresh();
@@ -1111,7 +1115,8 @@ function updateButtons() {
   $("start").textContent = size > 1 ? `一次发起 ${size} 题` : "发起投票";
   $("batch-deadline-note").hidden = size <= 1;
   $("batch-deadline-note").textContent = `所选截止时间适用于这 ${size} 道题。`;
-  $("start").disabled = busy || !state || (p && p.phase !== "published");
+  const rosterCheck = evaluateNextRoster();
+  $("start").disabled = busy || !state || (p && p.phase !== "published") || !rosterCheck.canStart;
   $("close").disabled = busy || !p || p.phase !== "open";
   $("publish").disabled = busy || !p || p.phase === "published";
   $("save-deadline").disabled = busy || p?.phase !== "open";
@@ -1121,7 +1126,185 @@ function updateButtons() {
   $("form-note").textContent =
     p && p.phase !== "published"
       ? "发起下一场前，请先公布本场结果。"
-      : "发起后将推送到在线投票器，收票期间可继续追加题目。";
+      : rosterCheck.canStart
+        ? "发题前可在下方「参与设备」调整参与范围，发起后本轮名单即锁定。"
+        : rosterCheck.reason;
+  renderRosterControls();
+}
+
+/* ==================== 参与设备选排控制 ==================== */
+function isRosterLocked() {
+  return Boolean(state?.poll && state.poll.phase !== "published");
+}
+
+function getRosterConfig() {
+  return (
+    state?.roster || {
+      mode: "all",
+      device_ids: [],
+      allow_late_join: true,
+      excluded_see_results: true,
+    }
+  );
+}
+
+function evaluateNextRoster() {
+  if (!state?.supports_roster) {
+    return { canStart: true, summary: "", reason: "", pill: "全员参与" };
+  }
+  const cfg = getRosterConfig();
+  const devices = state.devices || [];
+  const onlineCount = devices.filter((d) => d.online).length;
+  const listed = new Set(cfg.device_ids || []);
+
+  if (cfg.mode === "all") {
+    return {
+      canStart: true,
+      pill: "全员参与",
+      summary: `参与范围：全员参与（当前 ${onlineCount} 台在线，中途新机自动加入）`,
+      reason: "",
+    };
+  }
+  if (cfg.mode === "selected") {
+    const selectedDevices = devices.filter((d) => listed.has(d.id));
+    const selOnline = selectedDevices.filter((d) => d.online).length;
+    const selOffline = selectedDevices.length - selOnline;
+    if (selectedDevices.length === 0) {
+      return {
+        canStart: false,
+        pill: "未选设备",
+        summary: "参与范围：选中参与（尚未选中任何设备）",
+        reason: "当前为「选中参与」模式，请先在下方选中至少 1 台投票器。",
+      };
+    }
+    const offNote = selOffline > 0 ? ` · ${selOffline} 离线` : "";
+    return {
+      canStart: true,
+      pill: `选中 ${selectedDevices.length} 台`,
+      summary: `参与范围：仅选中 ${selectedDevices.length} 台参与（${selOnline} 在线${offNote}，中途新机不参与）`,
+      reason: "",
+    };
+  }
+
+  // cfg.mode === "exclude"
+  const excludedDevices = devices.filter((d) => listed.has(d.id));
+  const eligibleDevices = devices.filter((d) => !listed.has(d.id));
+  const elOnline = eligibleDevices.filter((d) => d.online).length;
+  if (!cfg.allow_late_join && eligibleDevices.length === 0) {
+    return {
+      canStart: false,
+      pill: "无可用设备",
+      summary: "参与范围：排除指定（已排除全部设备且锁定名单）",
+      reason: "已排除全部设备且未开启中途新机加入，请取消排除至少 1 台。",
+    };
+  }
+  const lateNote = cfg.allow_late_join ? "允许中途新机加入" : "锁定名单";
+  return {
+    canStart: true,
+    pill: excludedDevices.length ? `排除 ${excludedDevices.length} 台` : "全员参与",
+    summary: excludedDevices.length
+      ? `参与范围：排除 ${excludedDevices.length} 台，其余 ${eligibleDevices.length} 台参与（${elOnline} 在线 · ${lateNote}）`
+      : `参与范围：未排除设备（当前 ${eligibleDevices.length} 台参与 · ${lateNote}）`,
+    reason: "",
+  };
+}
+
+async function saveRosterConfig(next, toastMsg = "") {
+  if (!state?.supports_roster || busy || isRosterLocked()) return false;
+  const ok = await action("roster_config", next);
+  if (ok && toastMsg) showToast(toastMsg);
+  return ok;
+}
+
+function renderRosterControls() {
+  const panel = $("roster-panel");
+  const previewBar = $("roster-preview-bar");
+  if (!panel || !previewBar) return;
+  if (!state?.supports_roster || stageView) {
+    panel.hidden = true;
+    previewBar.hidden = true;
+    return;
+  }
+
+  panel.hidden = false;
+  const locked = isRosterLocked();
+  const cfg = getRosterConfig();
+  const activeRoster = state.active_roster;
+  const check = evaluateNextRoster();
+
+  // 发题表单上的范围预览条（仅在允许准备发题时显示）
+  previewBar.hidden = locked;
+  previewBar.classList.toggle("warn", !check.canStart);
+  $("roster-preview-text").textContent = check.canStart ? check.summary : check.reason;
+  $("roster-jump-btn").textContent = check.canStart ? "调整范围" : "去选设备";
+
+  panel.classList.toggle("locked", locked);
+  const pill = $("roster-summary-pill");
+  if (locked && activeRoster) {
+    pill.textContent = "本轮已锁定";
+    pill.classList.add("active");
+  } else {
+    pill.textContent = check.pill;
+    pill.classList.toggle("active", cfg.mode !== "all");
+  }
+
+  const lockedNote = $("roster-locked-note");
+  lockedNote.hidden = !locked;
+  if (locked && activeRoster) {
+    const seeText = activeRoster.excluded_see_results ? "公布结果时旁观机可看结果" : "旁观机全程待命";
+    lockedNote.textContent = `本轮名单已锁定：${activeRoster.summary}（${seeText}）。公布结果后可为下一轮调整。`;
+  }
+
+  const displayMode = locked && activeRoster ? activeRoster.mode : cfg.mode;
+  document.querySelectorAll(".roster-seg-btn").forEach((btn) => {
+    const active = btn.dataset.rosterMode === displayMode;
+    btn.setAttribute("aria-pressed", String(active));
+    btn.disabled = busy || locked;
+  });
+
+  const actionsRow = $("roster-actions-row");
+  actionsRow.hidden = locked || displayMode === "all";
+  const allowLateWrap = $("roster-allow-late-wrap");
+  allowLateWrap.hidden = displayMode !== "exclude";
+
+  const hasDevices = (state.devices || []).length > 0;
+  const hasOnline = (state.devices || []).some((d) => d.online);
+  if (displayMode === "selected") {
+    $("roster-quick-primary").textContent = "全选";
+    $("roster-quick-online").textContent = "仅选在线";
+    $("roster-quick-clear").textContent = "清空";
+    $("roster-quick-primary").disabled = busy || locked || !hasDevices;
+    $("roster-quick-online").disabled = busy || locked || !hasOnline;
+    $("roster-quick-clear").disabled = busy || locked || !(cfg.device_ids || []).length;
+  } else if (displayMode === "exclude") {
+    $("roster-quick-primary").textContent = "排除离线";
+    $("roster-quick-online").textContent = "全部恢复";
+    $("roster-quick-clear").textContent = "全选排除";
+    const hasOffline = (state.devices || []).some((d) => !d.online);
+    $("roster-quick-primary").disabled = busy || locked || !hasOffline;
+    $("roster-quick-online").disabled = busy || locked || !(cfg.device_ids || []).length;
+    $("roster-quick-clear").disabled = busy || locked || !hasDevices;
+  }
+
+  const allowLateInput = $("roster-allow-late");
+  allowLateInput.checked = locked && activeRoster ? activeRoster.allow_late_join : cfg.allow_late_join;
+  allowLateInput.disabled = busy || locked || displayMode !== "exclude";
+
+  const excludedResInput = $("roster-excluded-results");
+  excludedResInput.checked =
+    locked && activeRoster ? activeRoster.excluded_see_results : cfg.excluded_see_results;
+  excludedResInput.disabled = busy || locked;
+
+  const hint = $("roster-mode-hint");
+  if (locked) {
+    hint.textContent = "收票与待公布阶段参与名单不可变更";
+  } else if (displayMode === "selected") {
+    hint.textContent = "仅下方勾选的机器参与本轮，未选与中途新机均旁观";
+  } else if (displayMode === "exclude") {
+    hint.textContent = "下方标为「已排除」的机器不参与本轮，其余正常投票";
+  } else {
+    hint.textContent = "所有已入场及中途新连入的机器自动参与；也可直接点单台卡片快速排除";
+  }
 }
 
 /* ==================== 渲染大屏、设备与主界面 ==================== */
@@ -1137,9 +1320,18 @@ function renderStageDeadline(p) {
 }
 
 function renderStage(p, batch, onlineCount) {
+  const ar = state.active_roster;
+  const filteredStage = Boolean(p && ar && (ar.mode !== "all" || ar.excluded_count > 0));
   $("stage-code").textContent = state.join_code;
-  $("stage-online").textContent = String(onlineCount);
-  $("stage-device-limit").textContent = ` / ${state.max_devices || 10}`;
+  if (filteredStage) {
+    $("stage-online-label").textContent = "本轮参与";
+    $("stage-online").textContent = String(ar.eligible_online);
+    $("stage-device-limit").textContent = ` / ${ar.eligible_total}`;
+  } else {
+    $("stage-online-label").textContent = "在线设备";
+    $("stage-online").textContent = String(onlineCount);
+    $("stage-device-limit").textContent = ` / ${state.max_devices || 10}`;
+  }
   const totalShown = batch ? batch.reduce((s, q) => s + q.total, 0) : p?.total || 0;
   $("stage-votes").textContent = String(totalShown);
   $("stage-phase-text").textContent = p ? PHASES[p.phase] : "等待发起";
@@ -1151,6 +1343,11 @@ function renderStage(p, batch, onlineCount) {
   $("stage-prev").hidden = !hasBatch;
   $("stage-next").hidden = !hasBatch;
   $("stage-batch-tag").hidden = !hasBatch;
+  const stageRosterTag = $("stage-roster-tag");
+  if (stageRosterTag) {
+    stageRosterTag.hidden = !filteredStage;
+    if (filteredStage) stageRosterTag.textContent = ar.summary;
+  }
   if (!p) return;
 
   if (hasBatch) {
@@ -1231,10 +1428,16 @@ function renderStage(p, batch, onlineCount) {
 }
 
 function renderDevices(batch) {
+  const supportsRoster = Boolean(state?.supports_roster);
+  const locked = isRosterLocked();
+  const cfg = getRosterConfig();
+  const listed = new Set(cfg.device_ids || []);
+
   $("device-list").replaceChildren(
     ...state.devices.map((d) => {
+      const isExcludedVisual = supportsRoster && !d.eligible;
       const box = document.createElement("div");
-      box.className = `device${d.online ? " online" : ""}`;
+      box.className = `device${d.online ? " online" : ""}${isExcludedVisual ? " roster-excluded" : ""}`;
 
       const head = document.createElement("div");
       head.className = "device-head";
@@ -1305,16 +1508,84 @@ function renderDevices(batch) {
         box.append(form);
       }
 
+      if (supportsRoster) {
+        const roleRow = document.createElement("div");
+        roleRow.className = "device-role-row";
+        const roleBtn = document.createElement("button");
+        roleBtn.type = "button";
+        roleBtn.className = "device-role-btn";
+        const label = d.alias || d.id.toUpperCase();
+
+        if (locked) {
+          roleBtn.disabled = true;
+          if (d.eligible) {
+            roleBtn.classList.add("included");
+            roleBtn.textContent = "本轮参与";
+          } else {
+            roleBtn.classList.add("excluded");
+            roleBtn.textContent = "本轮旁观";
+          }
+        } else if (cfg.mode === "selected") {
+          const picked = listed.has(d.id);
+          roleBtn.disabled = busy;
+          roleBtn.classList.add(picked ? "included" : "excluded");
+          roleBtn.textContent = picked ? "✓ 已选参与" : "＋ 选中参与";
+          roleBtn.title = picked ? "点击取消参与本轮" : "点击选中参与下一轮";
+          roleBtn.onclick = () => {
+            const nextIds = picked
+              ? (cfg.device_ids || []).filter((id) => id !== d.id)
+              : [...(cfg.device_ids || []), d.id];
+            saveRosterConfig(
+              { ...cfg, mode: "selected", device_ids: nextIds },
+              picked ? `已取消选中 ${label}` : `已选中 ${label} 参与`,
+            );
+          };
+        } else if (cfg.mode === "exclude") {
+          const excluded = listed.has(d.id);
+          roleBtn.disabled = busy;
+          roleBtn.classList.add(excluded ? "explicit-excluded" : "included");
+          roleBtn.textContent = excluded ? "已排除 · 点此恢复" : "✓ 参与 · 点此排除";
+          roleBtn.onclick = () => {
+            const nextIds = excluded
+              ? (cfg.device_ids || []).filter((id) => id !== d.id)
+              : [...(cfg.device_ids || []), d.id];
+            saveRosterConfig(
+              { ...cfg, mode: "exclude", device_ids: nextIds },
+              excluded ? `已恢复 ${label} 参与` : `已排除 ${label}`,
+            );
+          };
+        } else {
+          // all 模式下提供一键快捷排除，直接切入「排除指定」
+          roleBtn.disabled = busy;
+          roleBtn.classList.add("included");
+          roleBtn.textContent = "参与 · 排除此机";
+          roleBtn.title = "点击将此机器设为排除（自动切换为「排除指定」模式）";
+          roleBtn.onclick = () => {
+            saveRosterConfig(
+              { ...cfg, mode: "exclude", device_ids: [d.id], allow_late_join: true },
+              `已将 ${label} 设为排除（其余机器正常参与）`,
+            );
+          };
+        }
+        roleRow.append(roleBtn);
+        box.append(roleRow);
+      }
+
       const detail = document.createElement("p");
-      const progress = batch
-        ? `已答 ${d.answered} / ${batch.length} 题`
-        : d.voted
-          ? "已投票 ✓"
-          : "未投票";
+      const notInCurrentRound = supportsRoster && state?.poll && d.active_eligible === false;
+      const progress = notInCurrentRound
+        ? "本轮旁观"
+        : batch
+          ? `已答 ${d.answered} / ${batch.length} 题`
+          : d.voted
+            ? "已投票 ✓"
+            : "未投票";
       detail.textContent = `${d.online ? "在线" : "离线"} · ${progress}`;
-      detail.className = `device-status${d.voted ? " done" : ""}`;
+      detail.className = `device-status${!notInCurrentRound && d.voted ? " done" : ""}`;
       box.append(detail);
 
+      const foot = document.createElement("div");
+      foot.className = "device-actions-foot";
       if (d.online) {
         if (state?.cloud_mode) {
           const kick = document.createElement("button");
@@ -1331,7 +1602,7 @@ function renderDevices(batch) {
               showToast(`已将 ${label} 移出会场`);
             }
           };
-          box.append(kick);
+          foot.append(kick);
         }
       } else {
         const remove = document.createElement("button");
@@ -1340,8 +1611,9 @@ function renderDevices(batch) {
         remove.textContent = "移除登记";
         remove.disabled = busy;
         remove.onclick = () => action("forget", { device_id: d.id });
-        box.append(remove);
+        foot.append(remove);
       }
+      if (foot.childElementCount) box.append(foot);
       return box;
     }),
   );
@@ -1458,7 +1730,10 @@ function render() {
   $("votes-label").textContent = batch ? "本组已收票" : "本题已收票";
   const totalVotes = batch ? batch.reduce((sum, q) => sum + q.total, 0) : p?.total || 0;
   $("votes").textContent = String(totalVotes);
-  const expectedVotes = batch ? onlineCount * batch.length : onlineCount;
+  const ar = state.active_roster;
+  const fixedTarget = Boolean(ar && (ar.mode === "selected" || !ar.allow_late_join));
+  const targetDevices = p && ar ? (fixedTarget ? ar.eligible_total : ar.eligible_online) : onlineCount;
+  const expectedVotes = batch ? targetDevices * batch.length : targetDevices;
   const denom = Math.max(expectedVotes, totalVotes);
   const turnoutPct = denom ? Math.min(100, Math.round((totalVotes * 100) / denom)) : 0;
   $("votes-bar").style.width = p ? `${turnoutPct}%` : "0%";
@@ -1508,7 +1783,16 @@ function render() {
     $("live-result-summary").textContent = result;
 
     $("turnout-label").textContent = p.phase === "published" ? "本题最终统计" : "本题参与进度";
-    $("turnout-detail").textContent = `${p.total} 票 / ${onlineCount} 台在线`;
+    if (ar && (ar.mode !== "all" || ar.excluded_count > 0)) {
+      if (fixedTarget) {
+        const offlineNote = ar.eligible_total > ar.eligible_online ? `（${ar.eligible_online} 在线）` : "";
+        $("turnout-detail").textContent = `${p.total} 票 / ${ar.eligible_total} 台参与${offlineNote}`;
+      } else {
+        $("turnout-detail").textContent = `${p.total} 票 / ${ar.eligible_online} 台在线参与 · 排除 ${ar.excluded_count} 台`;
+      }
+    } else {
+      $("turnout-detail").textContent = `${p.total} 票 / ${onlineCount} 台在线`;
+    }
 
     const maxVotes = Math.max(...(p.counts || [0]));
     const winners = p.counts ? p.counts.filter((c) => c === maxVotes).length : 0;
@@ -1598,7 +1882,14 @@ function render() {
 
   if (!editingAliasDevice || !state.devices.some((d) => d.id === editingAliasDevice)) {
     editingAliasDevice = null;
-    const listState = JSON.stringify([batch?.length || 1, state.devices]);
+    const listState = JSON.stringify([
+      batch?.length || 1,
+      state.poll?.phase || null,
+      state.roster || null,
+      state.active_roster || null,
+      state.devices,
+      busy,
+    ]);
     if (renderedDevices !== listState) {
       renderDevices(batch);
       renderedDevices = listState;
@@ -2265,6 +2556,10 @@ addQuestion();
 $("poll-form").onsubmit = (event) => {
   event.preventDefault();
   try {
+    const rosterCheck = evaluateNextRoster();
+    if (!rosterCheck.canStart) {
+      throw Error(rosterCheck.reason || "请先选择参与投票的设备。");
+    }
     const questions = [...$("questions").children].map((card, i) =>
       readDraft(card, `第 ${i + 1} 题`),
     );
@@ -2315,6 +2610,94 @@ $("device-limit-form").onsubmit = async (event) => {
     $("device-limit").value = state?.max_devices ?? limit;
     showToast(`已保存设备上限 ${limit} 台`);
   }
+};
+
+$("roster-jump-btn").onclick = () => {
+  const target = $("roster-panel") || $("panel-devices");
+  target?.scrollIntoView({ behavior: "smooth", block: "start" });
+};
+
+document.querySelectorAll(".roster-seg-btn").forEach((btn) => {
+  btn.onclick = () => {
+    const mode = btn.dataset.rosterMode;
+    const cfg = getRosterConfig();
+    if (!mode || mode === cfg.mode || isRosterLocked() || busy) return;
+    if (mode === "all") {
+      saveRosterConfig(
+        { mode: "all", device_ids: [], allow_late_join: true, excluded_see_results: cfg.excluded_see_results },
+        "已切换为全员参与",
+      );
+    } else if (mode === "selected") {
+      saveRosterConfig(
+        { mode: "selected", device_ids: [], allow_late_join: false, excluded_see_results: cfg.excluded_see_results },
+        "已切换为选中参与，请在下方勾选参与设备",
+      );
+    } else if (mode === "exclude") {
+      saveRosterConfig(
+        {
+          mode: "exclude",
+          device_ids: [],
+          allow_late_join: true,
+          excluded_see_results: cfg.excluded_see_results,
+        },
+        "已切换为排除指定，点击下方设备即可排除",
+      );
+    }
+  };
+});
+
+$("roster-quick-primary").onclick = () => {
+  const cfg = getRosterConfig();
+  if (isRosterLocked() || busy) return;
+  if (cfg.mode === "selected") {
+    const allIds = (state?.devices || []).map((d) => d.id);
+    saveRosterConfig({ ...cfg, mode: "selected", device_ids: allIds }, `已全选 ${allIds.length} 台设备`);
+  } else if (cfg.mode === "exclude") {
+    const offlineIds = (state?.devices || []).filter((d) => !d.online).map((d) => d.id);
+    saveRosterConfig({ ...cfg, mode: "exclude", device_ids: offlineIds }, `已排除 ${offlineIds.length} 台离线设备`);
+  }
+};
+
+$("roster-quick-online").onclick = () => {
+  const cfg = getRosterConfig();
+  if (isRosterLocked() || busy) return;
+  if (cfg.mode === "selected") {
+    const onlineIds = (state?.devices || []).filter((d) => d.online).map((d) => d.id);
+    saveRosterConfig({ ...cfg, mode: "selected", device_ids: onlineIds }, `已选中 ${onlineIds.length} 台在线设备`);
+  } else if (cfg.mode === "exclude") {
+    saveRosterConfig({ ...cfg, mode: "exclude", device_ids: [] }, "已恢复全部设备参与");
+  }
+};
+
+$("roster-quick-clear").onclick = () => {
+  const cfg = getRosterConfig();
+  if (isRosterLocked() || busy) return;
+  if (cfg.mode === "selected") {
+    saveRosterConfig({ ...cfg, mode: "selected", device_ids: [] }, "已清空选中设备");
+  } else if (cfg.mode === "exclude") {
+    const allIds = (state?.devices || []).map((d) => d.id);
+    saveRosterConfig({ ...cfg, mode: "exclude", device_ids: allIds }, `已排除全部 ${allIds.length} 台设备`);
+  }
+};
+
+$("roster-allow-late").onchange = (event) => {
+  const cfg = getRosterConfig();
+  if (isRosterLocked() || busy || cfg.mode !== "exclude") return;
+  const allow = Boolean(event.target.checked);
+  saveRosterConfig(
+    { ...cfg, allow_late_join: allow },
+    allow ? "已开启：中途新机自动参与" : "已锁定：中途新机不参与本轮",
+  );
+};
+
+$("roster-excluded-results").onchange = (event) => {
+  const cfg = getRosterConfig();
+  if (isRosterLocked() || busy) return;
+  const allowSee = Boolean(event.target.checked);
+  saveRosterConfig(
+    { ...cfg, excluded_see_results: allowSee },
+    allowSee ? "公布结果时未参与设备也可查看" : "公布结果时未参与设备保持待命",
+  );
 };
 $("stage-close").onclick = () => action("close", { poll_id: state?.poll?.id });
 $("stage-publish").onclick = () => action("publish", { poll_id: state?.poll?.id });

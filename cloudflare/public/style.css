@@ -2029,6 +2029,240 @@ code {
   text-decoration: underline;
 }
 
+/* ==================== 参与设备选排与发题前范围预览 ==================== */
+.roster-preview-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  margin: 4px 0 12px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-secondary);
+  border: 0.5px solid var(--separator-subtle);
+  font-size: 12px;
+  color: var(--label-secondary);
+}
+
+.roster-preview-bar.warn {
+  background: rgba(255, 149, 0, 0.1);
+  border-color: rgba(255, 149, 0, 0.32);
+  color: #9a5700;
+}
+
+.roster-preview-bar .text-button {
+  flex-shrink: 0;
+  padding: 2px 7px;
+  font-size: 12px;
+}
+
+.roster-panel {
+  border-radius: var(--radius-md);
+  background: var(--surface-secondary);
+  border: 0.5px solid var(--separator-subtle);
+  padding: 13px 15px;
+  margin-bottom: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.roster-panel.locked {
+  background: rgba(0, 0, 0, 0.025);
+}
+
+.roster-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.roster-head strong {
+  display: block;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--label);
+}
+
+.roster-head small {
+  display: block;
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--label-tertiary);
+}
+
+.roster-locked-note {
+  padding: 8px 11px;
+  border-radius: 9px;
+  background: var(--accent-soft);
+  color: #005bb5;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.45;
+}
+
+.roster-segmented {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 3px;
+  padding: 3px;
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.06);
+}
+
+.roster-seg-btn {
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--label-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 6px 8px;
+  min-height: 30px;
+  cursor: pointer;
+  transition: background-color 0.16s var(--ease-apple), color 0.16s var(--ease-apple), box-shadow 0.16s var(--ease-apple);
+}
+
+.roster-seg-btn:hover:not(:disabled) {
+  color: var(--label);
+}
+
+.roster-seg-btn[aria-pressed="true"] {
+  background: var(--surface);
+  color: var(--label);
+  font-weight: 600;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
+}
+
+.roster-seg-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.roster-actions-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.roster-quick-btns {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.roster-footer-row {
+  padding-top: 8px;
+  border-top: 0.5px solid var(--separator-subtle);
+}
+
+.roster-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 6px;
+  margin: 0;
+  font-size: 11.5px;
+  font-weight: 400;
+  color: var(--label-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.roster-check input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+  min-height: 0;
+  padding: 0;
+  margin: 0;
+  border-radius: 4px;
+  accent-color: var(--accent);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.roster-check input[type="checkbox"]:disabled {
+  cursor: not-allowed;
+}
+
+.device.roster-excluded {
+  opacity: 0.72;
+  background: var(--surface-secondary);
+  box-shadow: none;
+  border-style: dashed;
+}
+
+.device-role-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 1px;
+}
+
+.device-role-btn {
+  border: 0.5px solid transparent;
+  border-radius: var(--radius-pill);
+  padding: 3px 9px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.3;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  transition: background-color 0.15s var(--ease-apple), border-color 0.15s var(--ease-apple), color 0.15s var(--ease-apple);
+}
+
+.device-role-btn.included {
+  background: var(--green-soft);
+  border-color: var(--green-border);
+  color: var(--green-ink);
+}
+
+.device-role-btn.excluded {
+  background: rgba(142, 142, 147, 0.14);
+  border-color: rgba(142, 142, 147, 0.24);
+  color: var(--label-secondary);
+}
+
+.device-role-btn.explicit-excluded {
+  background: rgba(255, 149, 0, 0.13);
+  border-color: rgba(255, 149, 0, 0.3);
+  color: #9a5700;
+}
+
+.device-role-btn:hover:not(:disabled) {
+  filter: brightness(0.96);
+}
+
+.device-role-btn:disabled {
+  cursor: default;
+  opacity: 0.85;
+}
+
+.device-actions-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.stage-roster-tag {
+  background: rgba(52, 199, 89, 0.18);
+  color: #7ee29a;
+}
+
+.stage-overlay.light .stage-roster-tag {
+  background: var(--green-soft);
+  color: var(--green-ink);
+}
+
 .no-devices {
   font-size: 12.5px;
   color: var(--label-tertiary);

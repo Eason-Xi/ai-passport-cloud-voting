@@ -886,8 +886,273 @@ describe("共选 Cloudflare Workers + Durable Objects 主持台", () => {
       devices: Array<{ id: string; online: boolean; alias: string }>;
     };
     expect(stateAfterRejoin.devices).toEqual([
-      { id: "ddeeff001122", online: true, answered: 0, voted: false, alias: "" },
+      {
+        id: "ddeeff001122",
+        online: true,
+        answered: 0,
+        voted: false,
+        alias: "",
+        eligible: true,
+        active_eligible: null,
+      },
     ]);
     rejoinAlice.close();
+  });
+
+  it("支持发题前选中参与/排除指定/旁观结果配置，发题后严格锁定名单并覆盖全部边界场景", async () => {
+    const { cookie, nonce, joinCode, stagePath } = await loginAdmin();
+
+    // 1. 登记 3 台设备：D1 在线、D2 登记后离线（测预选离线设备）、D3 在线
+    const d1 = await DeviceClient.connect();
+    d1.sendJson({ v: 1, type: "hello", device_id: "aa0000000001", code: joinCode });
+    expect((await d1.nextJson<{ poll: unknown }>()).poll).toBeNull();
+
+    const d2Offline = await DeviceClient.connect();
+    d2Offline.sendJson({ v: 1, type: "hello", device_id: "aa0000000002", code: joinCode });
+    expect((await d2Offline.nextJson<{ poll: unknown }>()).poll).toBeNull();
+    d2Offline.close();
+
+    const d3 = await DeviceClient.connect();
+    d3.sendJson({ v: 1, type: "hello", device_id: "aa0000000003", code: joinCode });
+    expect((await d3.nextJson<{ poll: unknown }>()).poll).toBeNull();
+
+    // 2. 切为「选中参与」但未选任何设备时，发题应被 400 拦截
+    expect(
+      (await adminPost(cookie, nonce, "roster_config", {
+        mode: "selected",
+        device_ids: [],
+        excluded_see_results: true,
+      })).status,
+    ).toBe(200);
+    const emptySelectedStart = await adminPost(cookie, nonce, "create", {
+      title: "空名单测试",
+      options: ["A", "B"],
+    });
+    expect(emptySelectedStart.status).toBe(400);
+
+    // 3. 选中 D1（在线）+ D2（离线）参与，D3 旁观；开启公布结果时旁观机可看结果
+    expect(
+      (await adminPost(cookie, nonce, "roster_config", {
+        mode: "selected",
+        device_ids: ["aa0000000001", "aa0000000002"],
+        excluded_see_results: true,
+      })).status,
+    ).toBe(200);
+
+    const start1 = await adminPost(cookie, nonce, "create", {
+      title: "指定小组第一轮",
+      options: ["赞成", "反对"],
+    });
+    expect(start1.status).toBe(200);
+    // pushed_to 仅统计在线且有参与资格的设备（仅 D1）
+    expect(await start1.json()).toEqual({ ok: true, pushed_to: 1 });
+
+    const d1Poll = await d1.nextJson<{ poll: { id: string; title: string } }>();
+    expect(d1Poll.poll.title).toBe("指定小组第一轮");
+
+    const d3Standby = await d3.nextJson<{ poll: unknown; standby_reason?: string }>();
+    expect(d3Standby.poll).toBeNull();
+    expect(d3Standby.standby_reason).toBe("excluded");
+
+    // 4. 发题后（open 阶段）试图更改名单应返回 409 冲突
+    const lockedOpen = await adminPost(cookie, nonce, "roster_config", {
+      mode: "all",
+    });
+    expect(lockedOpen.status).toBe(409);
+
+    // 5. 被排除设备 D3 强行发送投票包（模拟断网缓存补传）应被拦截且不计票
+    d3.sendJson({ v: 1, type: "vote", poll_id: d1Poll.poll.id, choice: 0 });
+    const d3Err = await d3.nextJson<{ type: string; message: string }>();
+    expect(d3Err.type).toBe("error");
+    expect(d3Err.message).toContain("未安排此设备参与");
+    const d3Reset = await d3.nextJson<{ poll: unknown; standby_reason?: string }>();
+    expect(d3Reset.poll).toBeNull();
+    expect(d3Reset.standby_reason).toBe("excluded");
+
+    // 6. 发题后中途新连入的 D4 在「选中参与」模式下自动旁观，强投同样被拒
+    const d4 = await DeviceClient.connect();
+    d4.sendJson({ v: 1, type: "hello", device_id: "aa0000000004", code: joinCode });
+    const d4Snap = await d4.nextJson<{ poll: unknown; standby_reason?: string }>();
+    expect(d4Snap.poll).toBeNull();
+    expect(d4Snap.standby_reason).toBe("excluded");
+    d4.sendJson({ v: 1, type: "vote", poll_id: d1Poll.poll.id, choice: 1 });
+    expect((await d4.nextJson<{ type: string }>()).type).toBe("error");
+    await d4.nextJson();
+
+    // 7. 原本离线但已被预选的 D2 此时重新上线，立刻拿到进行中的题目并成功投票
+    const d2 = await DeviceClient.connect();
+    d2.sendJson({ v: 1, type: "hello", device_id: "aa0000000002", code: joinCode });
+    const d2Poll = await d2.nextJson<{ poll: { id: string; title: string } }>();
+    expect(d2Poll.poll.id).toBe(d1Poll.poll.id);
+
+    d1.sendJson({ v: 1, type: "vote", poll_id: d1Poll.poll.id, choice: 0 });
+    await d1.nextJson();
+    d2.sendJson({ v: 1, type: "vote", poll_id: d1Poll.poll.id, choice: 0 });
+    await d2.nextJson();
+
+    // 8. 收票中追加第 2 题应沿用冻结名单，仅推给 D1 和 D2
+    const q2Id = "1234567890abcdef";
+    const appendResp = await adminPost(cookie, nonce, "append_question", {
+      batch_id: d1Poll.poll.id,
+      question_id: q2Id,
+      title: "追加第二题",
+      options: ["甲", "乙"],
+      mode: "single",
+    });
+    expect(appendResp.status).toBe(200);
+    expect(await appendResp.json()).toEqual({ ok: true, pushed_to: 2 });
+    expect((await d1.nextJson<{ poll: { id: string } }>()).poll.id).toBe(q2Id);
+    expect((await d2.nextJson<{ poll: { id: string } }>()).poll.id).toBe(q2Id);
+    expect((await d3.nextJson<{ poll: unknown }>()).poll).toBeNull();
+    expect((await d4.nextJson<{ poll: unknown }>()).poll).toBeNull();
+
+    // 检查只读大屏：聚合数字准确，但隐藏 device_ids 隐私
+    const stageToken = new URL(stagePath, ORIGIN).searchParams.get("stage_token")!;
+    const stageState = (await (
+      await workerFetch(`/api/state?stage_token=${encodeURIComponent(stageToken)}`)
+    ).json()) as {
+      roster: { device_ids: string[] };
+      active_roster: {
+        mode: string;
+        locked: boolean;
+        device_ids: string[];
+        eligible_total: number;
+        eligible_online: number;
+        excluded_count: number;
+        summary: string;
+      };
+    };
+    expect(stageState.roster.device_ids).toEqual([]);
+    expect(stageState.active_roster).toMatchObject({
+      mode: "selected",
+      locked: true,
+      device_ids: [],
+      eligible_total: 2,
+      eligible_online: 2,
+      excluded_count: 2,
+      summary: "仅选中 2 台参与",
+    });
+
+    // 9. 截止阶段（closed）依然锁定名单不可改
+    expect((await adminPost(cookie, nonce, "close", { poll_id: d1Poll.poll.id })).status).toBe(200);
+    await d1.nextJson();
+    await d2.nextJson();
+    await d3.nextJson();
+    await d4.nextJson();
+    expect((await adminPost(cookie, nonce, "roster_config", { mode: "all" })).status).toBe(409);
+
+    // 10. 公布结果后，允许旁观查看（excluded_see_results: true），D3 收到结果（my_choice: -1）并能切题查看
+    expect((await adminPost(cookie, nonce, "publish", { poll_id: d1Poll.poll.id })).status).toBe(200);
+    await d1.nextJson();
+    await d2.nextJson();
+    const d3Pub = await d3.nextJson<{
+      poll: { phase: string; my_choice: number; total: number; counts: number[] };
+      standby_reason?: string;
+    }>();
+    expect(d3Pub.standby_reason).toBe("observer");
+    expect(d3Pub.poll.phase).toBe("published");
+    expect(d3Pub.poll.my_choice).toBe(-1);
+    expect(d3Pub.poll.total).toBe(2);
+    expect(d3Pub.poll.counts).toEqual([2, 0]);
+    await d4.nextJson();
+
+    d3.sendJson({ v: 1, type: "view", poll_id: q2Id });
+    const d3ViewQ2 = await d3.nextJson<{ poll: { id: string; phase: string } }>();
+    expect(d3ViewQ2.poll.id).toBe(q2Id);
+    expect(d3ViewQ2.poll.phase).toBe("published");
+
+    // 验证历史与 CSV 准确记录参与范围
+    const csvText = await (await workerFetch(`/api/history/${d1Poll.poll.id}/csv`, { headers: { Cookie: cookie } })).text();
+    expect(csvText).toContain("参与范围");
+    expect(csvText).toContain("仅选中 2 台参与");
+
+    // 11. 公布后名单解锁：切为「排除指定」，排除 D3，允许中途新机，且旁观不看结果（excluded_see_results: false）
+    expect(
+      (await adminPost(cookie, nonce, "roster_config", {
+        mode: "exclude",
+        device_ids: ["aa0000000003"],
+        allow_late_join: true,
+        excluded_see_results: false,
+      })).status,
+    ).toBe(200);
+
+    const start2 = await adminPost(cookie, nonce, "create", {
+      title: "排除单机第二轮",
+      options: ["红", "蓝"],
+    });
+    expect(start2.status).toBe(200);
+    // D1, D2, D4 共 3 台参与在线；D3 刚还在看上一轮结果，此刻必须被清回 poll: null
+    expect(await start2.json()).toEqual({ ok: true, pushed_to: 3 });
+
+    const d1R2 = await d1.nextJson<{ poll: { id: string; title: string } }>();
+    await d2.nextJson();
+    await d4.nextJson();
+    const d3Cleared = await d3.nextJson<{ poll: unknown; standby_reason?: string }>();
+    expect(d3Cleared.poll).toBeNull();
+    expect(d3Cleared.standby_reason).toBe("excluded");
+
+    // 允许中途新机时，新连入的 D5 直接拿到本轮题目并可正常投票
+    const d5 = await DeviceClient.connect();
+    d5.sendJson({ v: 1, type: "hello", device_id: "aa0000000005", code: joinCode });
+    const d5Poll = await d5.nextJson<{ poll: { id: string } }>();
+    expect(d5Poll.poll.id).toBe(d1R2.poll.id);
+    d5.sendJson({ v: 1, type: "vote", poll_id: d1R2.poll.id, choice: 1 });
+    await d5.nextJson();
+
+    // 公布第二轮结果：因 excluded_see_results: false，D3 依然保持 poll: null 且拒绝 view
+    expect((await adminPost(cookie, nonce, "publish", { poll_id: d1R2.poll.id })).status).toBe(200);
+    await d1.nextJson();
+    await d2.nextJson();
+    await d4.nextJson();
+    await d5.nextJson();
+    const d3StillQuiet = await d3.nextJson<{ poll: unknown; standby_reason?: string }>();
+    expect(d3StillQuiet.poll).toBeNull();
+    expect(d3StillQuiet.standby_reason).toBe("excluded");
+    d3.sendJson({ v: 1, type: "view", poll_id: d1R2.poll.id });
+    expect((await d3.nextJson<{ type: string; message: string }>()).message).toContain("未安排此设备查看结果");
+    await d3.nextJson();
+
+    // 12. 排除全部设备且关闭 allow_late_join 时拒绝发题；踢出设备时自动从 roster_devices 中清理僵尸 ID
+    const allIds = ["aa0000000001", "aa0000000002", "aa0000000003", "aa0000000004", "aa0000000005"];
+    expect(
+      (await adminPost(cookie, nonce, "roster_config", {
+        mode: "exclude",
+        device_ids: allIds,
+        allow_late_join: false,
+      })).status,
+    ).toBe(200);
+    expect((await adminPost(cookie, nonce, "create", { title: "全排除锁定", options: ["1", "2"] })).status).toBe(400);
+
+    // 踢出 D3 后，roster_devices 自动移除 D3
+    expect((await adminPost(cookie, nonce, "kick", { device_id: "aa0000000003" })).status).toBe(200);
+    const stateAfterKick = (await (await workerFetch("/api/state", { headers: { Cookie: cookie } })).json()) as {
+      roster: { device_ids: string[] };
+    };
+    expect(stateAfterKick.roster.device_ids).not.toContain("aa0000000003");
+
+    // 取消排除 D1 后在「排除指定 + 锁定名单」发第三轮：新机 D6 连入应被锁定在外
+    expect(
+      (await adminPost(cookie, nonce, "roster_config", {
+        mode: "exclude",
+        device_ids: ["aa0000000002", "aa0000000004", "aa0000000005"],
+        allow_late_join: false,
+      })).status,
+    ).toBe(200);
+    const start3 = await adminPost(cookie, nonce, "create", { title: "排除并锁定第三轮", options: ["是", "否"] });
+    expect(start3.status).toBe(200);
+    expect(await start3.json()).toEqual({ ok: true, pushed_to: 1 });
+
+    const d6 = await DeviceClient.connect();
+    d6.sendJson({ v: 1, type: "hello", device_id: "aa0000000006", code: joinCode });
+    const d6Snap = await d6.nextJson<{ poll: unknown; standby_reason?: string }>();
+    expect(d6Snap.poll).toBeNull();
+    expect(d6Snap.standby_reason).toBe("excluded");
+
+    d1.close();
+    d2.close();
+    d3.close();
+    d4.close();
+    d5.close();
+    d6.close();
   });
 });

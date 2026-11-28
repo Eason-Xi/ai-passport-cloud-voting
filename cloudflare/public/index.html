@@ -207,6 +207,10 @@
             <p class="help" id="deadline-upgrade" hidden>
               当前主持服务仅支持手动截止。用原数据库重启新版服务即可定时收票。
             </p>
+            <div class="roster-preview-bar" id="roster-preview-bar" hidden>
+              <span id="roster-preview-text">参与范围：全员参与</span>
+              <button type="button" class="text-button" id="roster-jump-btn">去选设备</button>
+            </div>
             <button class="primary" id="start" type="submit">发起投票</button>
             <p class="form-note" id="form-note">
               发起后将推送到在线投票器，收票期间可继续追加题目。
@@ -390,6 +394,43 @@
             </form>
           </div>
 
+          <div class="roster-panel" id="roster-panel" hidden>
+            <div class="roster-head">
+              <div>
+                <strong>参与范围</strong>
+                <small id="roster-mode-hint">发题前配置，发起投票后本轮自动锁定不可更改</small>
+              </div>
+              <span class="pill" id="roster-summary-pill">全员参与</span>
+            </div>
+
+            <div class="roster-locked-note" id="roster-locked-note" hidden></div>
+
+            <div class="roster-segmented" role="group" aria-label="投票参与模式">
+              <button type="button" class="roster-seg-btn" data-roster-mode="all" aria-pressed="true">全员参与</button>
+              <button type="button" class="roster-seg-btn" data-roster-mode="selected" aria-pressed="false">选中参与</button>
+              <button type="button" class="roster-seg-btn" data-roster-mode="exclude" aria-pressed="false">排除指定</button>
+            </div>
+
+            <div class="roster-actions-row" id="roster-actions-row" hidden>
+              <div class="roster-quick-btns">
+                <button type="button" class="mini-tool" id="roster-quick-primary">全选</button>
+                <button type="button" class="mini-tool" id="roster-quick-online">仅选在线</button>
+                <button type="button" class="mini-tool" id="roster-quick-clear">清空</button>
+              </div>
+              <label class="roster-check" id="roster-allow-late-wrap" hidden>
+                <input type="checkbox" id="roster-allow-late" checked />
+                <span>允许中途新机加入</span>
+              </label>
+            </div>
+
+            <div class="roster-footer-row">
+              <label class="roster-check">
+                <input type="checkbox" id="roster-excluded-results" checked />
+                <span>公布结果时，未参与设备也可查看最终结果</span>
+              </label>
+            </div>
+          </div>
+
           <div id="device-list"></div>
         </section>
 
@@ -513,7 +554,7 @@
             <strong id="stage-code">----</strong>
           </div>
           <div class="stage-stat">
-            <span>在线设备</span>
+            <span id="stage-online-label">在线设备</span>
             <strong><em id="stage-online">0</em><span id="stage-device-limit"> / 10</span></strong>
           </div>
           <div class="stage-stat">
@@ -539,6 +580,7 @@
           <div class="stage-header-block">
             <div class="stage-badges">
               <span class="stage-batch-tag" id="stage-batch-tag" hidden></span>
+              <span class="stage-batch-tag stage-roster-tag" id="stage-roster-tag" hidden></span>
               <div class="stage-countdown" id="stage-countdown" hidden>
                 <span id="stage-time-left"></span>
                 <small id="stage-deadline-at"></small>

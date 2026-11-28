@@ -1,5 +1,25 @@
 export type PollMode = "single" | "approval" | "rating" | "quiz";
 export type PollPhase = "open" | "closed" | "published";
+export type RosterMode = "all" | "selected" | "exclude";
+
+export interface RosterConfig {
+  mode: RosterMode;
+  device_ids: string[];
+  allow_late_join: boolean;
+  excluded_see_results: boolean;
+}
+
+export interface ActiveRosterState {
+  mode: RosterMode;
+  locked: boolean;
+  device_ids: string[];
+  allow_late_join: boolean;
+  excluded_see_results: boolean;
+  eligible_total: number;
+  eligible_online: number;
+  excluded_count: number;
+  summary: string;
+}
 
 export interface ModeSummaryApproval {
   yes: number;
@@ -63,6 +83,7 @@ export interface DeviceSnapshot {
   type: "state";
   poll: PollItemDevice | null;
   join_code?: string;
+  standby_reason?: "excluded" | "observer";
 }
 
 export interface DeviceStatus {
@@ -71,6 +92,8 @@ export interface DeviceStatus {
   answered: number;
   voted: boolean;
   alias: string;
+  eligible: boolean;
+  active_eligible: boolean | null;
 }
 
 export interface HostStateResponse {
@@ -99,10 +122,13 @@ export interface HostStateResponse {
   supports_history_delete: boolean;
   supports_open_join: boolean;
   supports_rotate_join_code: boolean;
+  supports_roster: boolean;
   open_join_remaining_ms: number;
   open_join_until_ms: number | null;
   history_count: number;
   devices: DeviceStatus[];
+  roster: RosterConfig;
+  active_roster: ActiveRosterState | null;
   cloud_mode: true;
   readonly_stage: boolean;
   ws_url: string;
@@ -148,6 +174,7 @@ export interface PollReportSummary {
   question_count: number;
   participants: number;
   total_votes: number;
+  roster_summary?: string;
 }
 
 export interface PollReportDetail {
@@ -158,6 +185,7 @@ export interface PollReportDetail {
   question_count: number;
   participants: number;
   total_votes: number;
+  roster_summary?: string;
   questions: ReportQuestion[];
 }
 
