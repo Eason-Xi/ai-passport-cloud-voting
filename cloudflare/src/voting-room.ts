@@ -1,6 +1,8 @@
 import { DurableObject } from "cloudflare:workers";
 import type {
   ActiveRosterState,
+  CustomMode,
+  CustomModeSpec,
   DeviceSnapshot,
   DeviceStatus,
   HostStateResponse,
@@ -21,6 +23,7 @@ import {
   DEFAULT_DEVICE_LIMIT,
   MAX_ALIAS_LENGTH,
   MAX_BATCH_POLLS,
+  MAX_CUSTOM_MODES,
   MAX_DEVICE_LIMIT,
   MAX_MESSAGE_BYTES,
   OTP_COOLDOWN_MS,
@@ -33,6 +36,7 @@ import {
   isStrictInt,
   modeSummary,
   normalizeEmail,
+  parseCustomModeInput,
   randomHex,
   randomJoinCode,
   randomOtpCode,
@@ -52,6 +56,7 @@ interface PollRow {
   deadline_at_ms: number | null;
   batch_id: string;
   mode: PollMode;
+  mode_meta: string | null;
   correct_choice: number | null;
   history_deleted: number;
   roster_mode: RosterMode;
@@ -59,6 +64,18 @@ interface PollRow {
   roster_allow_late: number;
   roster_eligible: string | null;
   excluded_see_results: number;
+  [key: string]: SqlStorageValue;
+}
+
+interface CustomModeRow {
+  room_id: string;
+  id: string;
+  name: string;
+  guide: string;
+  base_kind: PollMode;
+  fixed_options: string | null;
+  rule_config: string;
+  updated_at_ms: number;
   [key: string]: SqlStorageValue;
 }
 
@@ -174,6 +191,17 @@ export class VotingRoom extends DurableObject<Env> {
         created REAL NOT NULL,
         PRIMARY KEY (poll_id, device_id)
       );
+      CREATE TABLE IF NOT EXISTS custom_modes (
+        room_id TEXT NOT NULL,
+        id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        guide TEXT NOT NULL DEFAULT '',
+        base_kind TEXT NOT NULL,
+        fixed_options TEXT,
+        rule_config TEXT NOT NULL DEFAULT '{}',
+        updated_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (room_id, id)
+      );
     `);
 
     // devices：单租户(id) 幂等迁移为多租户复合主键 (room_id, id)
@@ -200,7 +228,7 @@ export class VotingRoom extends DurableObject<Env> {
       `);
     }
 
-    // question_library：单租户(id) 幂等迁移为多租户复合主键 (room_id, id)
+    // question_library：单租户(id) 幂等迁移为多租户复合主键 (room_id, id) 并补齐 mode_meta
     if (!this.tableExists("question_library")) {
       this.sql.exec(`
         CREATE TABLE question_library (
@@ -209,6 +237,7 @@ export class VotingRoom extends DurableObject<Env> {
           title TEXT NOT NULL,
           options TEXT NOT NULL,
           mode TEXT NOT NULL,
+          mode_meta TEXT,
           correct_choice INTEGER,
           revision INTEGER NOT NULL,
           updated_at_ms INTEGER NOT NULL,
@@ -224,6 +253,7 @@ export class VotingRoom extends DurableObject<Env> {
           title TEXT NOT NULL,
           options TEXT NOT NULL,
           mode TEXT NOT NULL,
+          mode_meta TEXT,
           correct_choice INTEGER,
           revision INTEGER NOT NULL,
           updated_at_ms INTEGER NOT NULL,
@@ -233,6 +263,8 @@ export class VotingRoom extends DurableObject<Env> {
         SELECT '${DEFAULT_ROOM_ID}', id, title, options, mode, correct_choice, revision, updated_at_ms FROM question_library_v1;
         DROP TABLE question_library_v1;
       `);
+    } else if (!this.tableColumns("question_library").has("mode_meta")) {
+      this.sql.exec(`ALTER TABLE question_library ADD COLUMN mode_meta TEXT;`);
     }
 
     // rooms：幂等补充参与设备名单配置列
@@ -252,7 +284,7 @@ export class VotingRoom extends DurableObject<Env> {
       }
     }
 
-    // polls：增加 room_id 与冻结参与名单字段
+    // polls：增加 room_id、mode_meta 与冻结参与名单字段
     if (!this.tableExists("polls")) {
       this.sql.exec(`
         CREATE TABLE polls (
@@ -265,6 +297,7 @@ export class VotingRoom extends DurableObject<Env> {
           deadline_at_ms INTEGER,
           batch_id TEXT NOT NULL,
           mode TEXT NOT NULL DEFAULT 'single',
+          mode_meta TEXT,
           correct_choice INTEGER,
           history_deleted INTEGER NOT NULL DEFAULT 0,
           roster_mode TEXT NOT NULL DEFAULT 'all',
@@ -278,6 +311,9 @@ export class VotingRoom extends DurableObject<Env> {
       const pollCols = this.tableColumns("polls");
       if (!pollCols.has("room_id")) {
         this.sql.exec(`ALTER TABLE polls ADD COLUMN room_id TEXT NOT NULL DEFAULT '${DEFAULT_ROOM_ID}';`);
+      }
+      if (!pollCols.has("mode_meta")) {
+        this.sql.exec(`ALTER TABLE polls ADD COLUMN mode_meta TEXT;`);
       }
       if (!pollCols.has("roster_mode")) {
         this.sql.exec(`ALTER TABLE polls ADD COLUMN roster_mode TEXT NOT NULL DEFAULT 'all';`);
@@ -355,6 +391,7 @@ export class VotingRoom extends DurableObject<Env> {
       CREATE INDEX IF NOT EXISTS polls_open_deadline ON polls(phase, deadline_at_ms);
       CREATE INDEX IF NOT EXISTS poll_reports_by_room ON poll_reports(room_id);
       CREATE INDEX IF NOT EXISTS sessions_by_room ON sessions(room_id);
+      CREATE INDEX IF NOT EXISTS custom_modes_by_room ON custom_modes(room_id, updated_at_ms);
     `);
 
     this.ensureDefaultRoom();
@@ -585,6 +622,77 @@ export class VotingRoom extends DurableObject<Env> {
     };
   }
 
+  private parseModeMeta(raw: string | null | undefined): CustomModeSpec | null {
+    if (!raw) return null;
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+      return parsed as CustomModeSpec;
+    } catch {
+      return null;
+    }
+  }
+
+  private rowToCustomMode(row: CustomModeRow): CustomMode {
+    let fixedOptions: string[] | null = null;
+    if (row.fixed_options) {
+      try {
+        const parsed: unknown = JSON.parse(row.fixed_options);
+        if (Array.isArray(parsed)) {
+          fixedOptions = parsed.filter((v): v is string => typeof v === "string");
+        }
+      } catch {
+        fixedOptions = null;
+      }
+    }
+    let rule: Record<string, unknown> = {};
+    try {
+      const parsed: unknown = JSON.parse(row.rule_config || "{}");
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        rule = parsed as Record<string, unknown>;
+      }
+    } catch {
+      rule = {};
+    }
+    const mode: CustomMode = {
+      id: row.id,
+      name: row.name,
+      guide: row.guide || "",
+      base_kind: row.base_kind,
+      fixed_options: fixedOptions,
+      updated_at_ms: row.updated_at_ms,
+    };
+    if (row.base_kind === "approval") {
+      mode.yes_index = typeof rule.yes_index === "number" ? rule.yes_index : 0;
+      mode.abstain_index = typeof rule.abstain_index === "number" ? rule.abstain_index : null;
+      mode.pass_pct = typeof rule.pass_pct === "number" ? rule.pass_pct : 50;
+      mode.pass_op = rule.pass_op === "gte" ? "gte" : "gt";
+    } else if (row.base_kind === "rating") {
+      mode.weights = Array.isArray(rule.weights)
+        ? rule.weights.filter((n): n is number => typeof n === "number")
+        : [];
+      mode.unit = typeof rule.unit === "string" ? rule.unit : "分";
+    }
+    return mode;
+  }
+
+  private listCustomModes(roomId: string): CustomMode[] {
+    const rows = this.sql
+      .exec<CustomModeRow>(
+        "SELECT * FROM custom_modes WHERE room_id = ? ORDER BY updated_at_ms DESC, rowid DESC",
+        roomId,
+      )
+      .toArray();
+    return rows.map((row) => this.rowToCustomMode(row));
+  }
+
+  private getCustomMode(roomId: string, modeId: string): CustomMode | null {
+    const row = this.sql
+      .exec<CustomModeRow>("SELECT * FROM custom_modes WHERE room_id = ? AND id = ?", roomId, modeId)
+      .toArray()[0];
+    return row ? this.rowToCustomMode(row) : null;
+  }
+
   private readRateBucket(bucket: string, windowMs: number, now: number): number[] {
     const row = this.sql
       .exec<{ timestamps: string }>("SELECT timestamps FROM rate_limits WHERE bucket = ?", bucket)
@@ -661,6 +769,7 @@ export class VotingRoom extends DurableObject<Env> {
       const options = JSON.parse(poll.options) as string[];
       const counts = this.countsForPoll(poll.id, options.length);
       const total = counts.reduce((sum, n) => sum + n, 0);
+      const modeMeta = this.parseModeMeta(poll.mode_meta);
       return {
         id: poll.id,
         title: poll.title,
@@ -668,8 +777,9 @@ export class VotingRoom extends DurableObject<Env> {
         counts,
         total,
         mode: poll.mode,
+        ...(modeMeta ? { mode_meta: modeMeta } : {}),
         correct_choice: poll.correct_choice,
-        mode_summary: modeSummary(poll.mode, poll.correct_choice, counts),
+        mode_summary: modeSummary(poll.mode, poll.correct_choice, counts, modeMeta),
       };
     });
     const participantRow = this.sql
@@ -741,6 +851,7 @@ export class VotingRoom extends DurableObject<Env> {
     const options = JSON.parse(poll.options) as string[];
     const counts = this.countsForPoll(poll.id, options.length);
     const total = counts.reduce((sum, n) => sum + n, 0);
+    const modeMeta = this.parseModeMeta(poll.mode_meta);
     const item: PollItemHost = {
       id: poll.id,
       title: poll.title,
@@ -750,8 +861,9 @@ export class VotingRoom extends DurableObject<Env> {
       counts,
       total,
       mode: poll.mode,
+      ...(modeMeta ? { mode_meta: modeMeta } : {}),
       correct_choice: poll.correct_choice,
-      mode_summary: modeSummary(poll.mode, poll.correct_choice, counts),
+      mode_summary: modeSummary(poll.mode, poll.correct_choice, counts, modeMeta),
     };
     if (poll.deadline_at_ms !== null) {
       item.deadline_at_ms = poll.deadline_at_ms;
@@ -1729,12 +1841,14 @@ export class VotingRoom extends DurableObject<Env> {
       supports_open_join: false,
       supports_rotate_join_code: true,
       supports_roster: true,
+      supports_custom_modes: true,
       open_join_remaining_ms: 0,
       open_join_until_ms: null,
       history_count: historyCountRow ? historyCountRow.count : 0,
       devices,
       roster,
       active_roster: activeRoster,
+      custom_modes: readonlyStage ? [] : this.listCustomModes(roomId),
       cloud_mode: true,
       readonly_stage: readonlyStage,
       ws_url: wsUrl,
@@ -1756,22 +1870,27 @@ export class VotingRoom extends DurableObject<Env> {
         title: string;
         options: string;
         mode: PollMode;
+        mode_meta: string | null;
         correct_choice: number | null;
         revision: number;
       }>(
-        "SELECT id, title, options, mode, correct_choice, revision FROM question_library WHERE room_id = ? ORDER BY updated_at_ms DESC, rowid DESC",
+        "SELECT id, title, options, mode, mode_meta, correct_choice, revision FROM question_library WHERE room_id = ? ORDER BY updated_at_ms DESC, rowid DESC",
         roomId,
       )
       .toArray();
     return {
-      questions: rows.map((row) => ({
-        id: row.id,
-        title: row.title,
-        options: JSON.parse(row.options) as string[],
-        mode: row.mode,
-        correct_choice: row.correct_choice,
-        revision: row.revision,
-      })),
+      questions: rows.map((row) => {
+        const modeMeta = this.parseModeMeta(row.mode_meta);
+        return {
+          id: row.id,
+          title: row.title,
+          options: JSON.parse(row.options) as string[],
+          mode: row.mode,
+          ...(modeMeta ? { mode_meta: modeMeta } : {}),
+          correct_choice: row.correct_choice,
+          revision: row.revision,
+        };
+      }),
     };
   }
 
@@ -1841,6 +1960,7 @@ export class VotingRoom extends DurableObject<Env> {
       counts: q.counts ?? [],
       total: q.total ?? 0,
       mode: (q.mode ?? "single") as PollMode,
+      ...(q.mode_meta ? { mode_meta: q.mode_meta } : {}),
       correct_choice: q.correct_choice ?? null,
       mode_summary: q.mode_summary ?? {},
     }));
@@ -1863,12 +1983,15 @@ export class VotingRoom extends DurableObject<Env> {
     roomId: string,
     action: string,
     data: Record<string, unknown>,
-  ): Promise<{ ok: true; pushed_to?: number; join_code?: string; stage_share_path?: string } | { error: string; status: number }> {
+  ): Promise<
+    | { ok: true; pushed_to?: number; join_code?: string; stage_share_path?: string; mode_id?: string }
+    | { error: string; status: number }
+  > {
     try {
       this.requireRoom(roomId);
       let shouldBroadcast = false;
       let shouldSyncAlarm = false;
-      const extra: { join_code?: string; stage_share_path?: string } = {};
+      const extra: { join_code?: string; stage_share_path?: string; mode_id?: string } = {};
 
       if (action === "create") {
         this.createQuestions(roomId, [data], data);
@@ -1921,6 +2044,10 @@ export class VotingRoom extends DurableObject<Env> {
         this.setDeviceLimit(roomId, data.limit);
       } else if (action === "roster_config") {
         this.setRosterConfig(roomId, data);
+      } else if (action === "custom_mode_save") {
+        extra.mode_id = this.saveCustomMode(roomId, data);
+      } else if (action === "custom_mode_delete") {
+        this.deleteCustomMode(roomId, data.id);
       } else if (action === "library_save") {
         this.saveLibraryQuestion(roomId, data);
       } else if (action === "history_delete") {
@@ -1957,9 +2084,10 @@ export class VotingRoom extends DurableObject<Env> {
   }
 
   private createQuestions(roomId: string, questions: unknown[], data: Record<string, unknown>): void {
+    const modeLookup = (id: string) => this.getCustomMode(roomId, id);
     const entries = questions.map((question, idx) => {
       try {
-        return readQuestion(question);
+        return readQuestion(question, modeLookup);
       } catch (err) {
         if (questions.length === 1 || !(err instanceof ValidationError)) throw err;
         throw new ValidationError(`第 ${idx + 1} 题：${err.message}`);
@@ -2016,14 +2144,15 @@ export class VotingRoom extends DurableObject<Env> {
         const id = idx === 0 ? batchId : randomHex(8);
         this.sql.exec(
           `INSERT INTO polls (
-             id, room_id, title, options, mode, correct_choice, phase, created, deadline_at_ms, batch_id,
+             id, room_id, title, options, mode, mode_meta, correct_choice, phase, created, deadline_at_ms, batch_id,
              roster_mode, roster_devices, roster_allow_late, roster_eligible, excluded_see_results
-           ) VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?)`,
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?)`,
           id,
           roomId,
           entry.title,
           entry.optionsJson,
           entry.mode,
+          entry.modeMetaJson,
           entry.correctChoice,
           now / 1000,
           deadline,
@@ -2039,7 +2168,7 @@ export class VotingRoom extends DurableObject<Env> {
   }
 
   private appendQuestion(roomId: string, data: Record<string, unknown>): void {
-    const entry = readQuestion(data);
+    const entry = readQuestion(data, (id) => this.getCustomMode(roomId, id));
     const questionId = data.question_id;
     if (typeof questionId !== "string" || !HEX16_RE.test(questionId)) {
       throw new ValidationError("追加题目的编号无效");
@@ -2058,8 +2187,9 @@ export class VotingRoom extends DurableObject<Env> {
           title: string;
           options: string;
           mode: PollMode;
+          mode_meta: string | null;
           correct_choice: number | null;
-        }>("SELECT room_id, batch_id, title, options, mode, correct_choice FROM polls WHERE id = ?", questionId)
+        }>("SELECT room_id, batch_id, title, options, mode, mode_meta, correct_choice FROM polls WHERE id = ?", questionId)
         .toArray()[0];
       if (existing) {
         if (
@@ -2069,6 +2199,7 @@ export class VotingRoom extends DurableObject<Env> {
           existing.title === entry.title &&
           existing.options === entry.optionsJson &&
           existing.mode === entry.mode &&
+          (existing.mode_meta ?? null) === (entry.modeMetaJson ?? null) &&
           existing.correct_choice === entry.correctChoice
         ) {
           return;
@@ -2090,14 +2221,15 @@ export class VotingRoom extends DurableObject<Env> {
       }
       this.sql.exec(
         `INSERT INTO polls (
-           id, room_id, title, options, mode, correct_choice, phase, created, deadline_at_ms, batch_id,
+           id, room_id, title, options, mode, mode_meta, correct_choice, phase, created, deadline_at_ms, batch_id,
            roster_mode, roster_devices, roster_allow_late, roster_eligible, excluded_see_results
-         ) VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?)`,
         questionId,
         roomId,
         entry.title,
         entry.optionsJson,
         entry.mode,
+        entry.modeMetaJson,
         entry.correctChoice,
         now / 1000,
         batch.deadline_at_ms,
@@ -2394,6 +2526,89 @@ export class VotingRoom extends DurableObject<Env> {
     });
   }
 
+  private saveCustomMode(roomId: string, data: Record<string, unknown>): string {
+    const parsed = parseCustomModeInput(data);
+    const rawId = data.id;
+    let modeId: string | null = null;
+    if (rawId !== undefined && rawId !== null && rawId !== "") {
+      if (typeof rawId !== "string" || !HEX16_RE.test(rawId)) {
+        throw new ValidationError("自定义模式编号无效");
+      }
+      modeId = rawId;
+    }
+
+    const now = Date.now();
+    return this.ctx.storage.transactionSync(() => {
+      const existingModes = this.sql
+        .exec<{ id: string; name: string }>("SELECT id, name FROM custom_modes WHERE room_id = ?", roomId)
+        .toArray();
+
+      const dup = existingModes.find(
+        (m) => m.name.toLowerCase() === parsed.name.toLowerCase() && m.id !== modeId,
+      );
+      if (dup) {
+        throw new ValidationError(`已存在名为「${parsed.name}」的自定义模式，请换一个名称`, 409);
+      }
+
+      const fixedJson = parsed.fixed_options ? JSON.stringify(parsed.fixed_options) : null;
+      const ruleJson = JSON.stringify(parsed.rule_config);
+
+      if (modeId) {
+        const exists = existingModes.some((m) => m.id === modeId);
+        if (!exists) {
+          throw new ValidationError("找不到要编辑的自定义模式，可能已被删除", 404);
+        }
+        this.sql.exec(
+          `UPDATE custom_modes
+           SET name = ?, guide = ?, base_kind = ?, fixed_options = ?, rule_config = ?, updated_at_ms = ?
+           WHERE room_id = ? AND id = ?`,
+          parsed.name,
+          parsed.guide,
+          parsed.base_kind,
+          fixedJson,
+          ruleJson,
+          now,
+          roomId,
+          modeId,
+        );
+        return modeId;
+      }
+
+      if (existingModes.length >= MAX_CUSTOM_MODES) {
+        throw new ValidationError(`单个会场最多保存 ${MAX_CUSTOM_MODES} 个自定义投票模式，请先删除不需要的模式`);
+      }
+      const nextId = randomHex(8);
+      this.sql.exec(
+        `INSERT INTO custom_modes (room_id, id, name, guide, base_kind, fixed_options, rule_config, updated_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        roomId,
+        nextId,
+        parsed.name,
+        parsed.guide,
+        parsed.base_kind,
+        fixedJson,
+        ruleJson,
+        now,
+      );
+      return nextId;
+    });
+  }
+
+  private deleteCustomMode(roomId: string, rawId: unknown): void {
+    if (typeof rawId !== "string" || !HEX16_RE.test(rawId)) {
+      throw new ValidationError("自定义模式编号无效");
+    }
+    this.ctx.storage.transactionSync(() => {
+      const existed = this.sql
+        .exec("SELECT 1 FROM custom_modes WHERE room_id = ? AND id = ?", roomId, rawId)
+        .toArray()[0];
+      if (!existed) {
+        throw new ValidationError("找不到要删除的自定义模式", 404);
+      }
+      this.sql.exec("DELETE FROM custom_modes WHERE room_id = ? AND id = ?", roomId, rawId);
+    });
+  }
+
   private saveLibraryQuestion(roomId: string, data: Record<string, unknown>): void {
     const questionId = data.id;
     const revision = data.revision ?? null;
@@ -2403,17 +2618,18 @@ export class VotingRoom extends DurableObject<Env> {
     if (revision !== null && (!isStrictInt(revision) || revision < 1)) {
       throw new ValidationError("题库版本无效");
     }
-    const entry = readQuestion(data);
+    const entry = readQuestion(data, (id) => this.getCustomMode(roomId, id));
     this.ctx.storage.transactionSync(() => {
       const current = this.sql
         .exec<{
           title: string;
           options: string;
           mode: PollMode;
+          mode_meta: string | null;
           correct_choice: number | null;
           revision: number;
         }>(
-          "SELECT title, options, mode, correct_choice, revision FROM question_library WHERE room_id = ? AND id = ?",
+          "SELECT title, options, mode, mode_meta, correct_choice, revision FROM question_library WHERE room_id = ? AND id = ?",
           roomId,
           questionId,
         )
@@ -2423,13 +2639,14 @@ export class VotingRoom extends DurableObject<Env> {
           throw new ValidationError("找不到这道题，请返回题库再试");
         }
         this.sql.exec(
-          `INSERT INTO question_library (room_id, id, title, options, mode, correct_choice, revision, updated_at_ms)
-           VALUES (?, ?, ?, ?, ?, ?, 1, ?)`,
+          `INSERT INTO question_library (room_id, id, title, options, mode, mode_meta, correct_choice, revision, updated_at_ms)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)`,
           roomId,
           questionId,
           entry.title,
           entry.optionsJson,
           entry.mode,
+          entry.modeMetaJson,
           entry.correctChoice,
           Date.now(),
         );
@@ -2439,6 +2656,7 @@ export class VotingRoom extends DurableObject<Env> {
         current.title === entry.title &&
         current.options === entry.optionsJson &&
         current.mode === entry.mode &&
+        (current.mode_meta ?? null) === (entry.modeMetaJson ?? null) &&
         current.correct_choice === entry.correctChoice
       ) {
         return;
@@ -2448,11 +2666,12 @@ export class VotingRoom extends DurableObject<Env> {
       }
       this.sql.exec(
         `UPDATE question_library
-         SET title = ?, options = ?, mode = ?, correct_choice = ?, revision = revision + 1, updated_at_ms = ?
+         SET title = ?, options = ?, mode = ?, mode_meta = ?, correct_choice = ?, revision = revision + 1, updated_at_ms = ?
          WHERE room_id = ? AND id = ?`,
         entry.title,
         entry.optionsJson,
         entry.mode,
+        entry.modeMetaJson,
         entry.correctChoice,
         Date.now(),
         roomId,

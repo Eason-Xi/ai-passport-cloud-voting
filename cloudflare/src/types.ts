@@ -1,6 +1,34 @@
 export type PollMode = "single" | "approval" | "rating" | "quiz";
 export type PollPhase = "open" | "closed" | "published";
 export type RosterMode = "all" | "selected" | "exclude";
+export type PassOperator = "gt" | "gte";
+
+export interface CustomModeSpec {
+  id: string;
+  name: string;
+  base_kind: PollMode;
+  yes_index?: number;
+  abstain_index?: number | null;
+  pass_pct?: number;
+  pass_op?: PassOperator;
+  weights?: number[];
+  unit?: string;
+}
+
+export interface CustomMode {
+  id: string;
+  name: string;
+  guide: string;
+  base_kind: PollMode;
+  fixed_options: string[] | null;
+  yes_index?: number;
+  abstain_index?: number | null;
+  pass_pct?: number;
+  pass_op?: PassOperator;
+  weights?: number[];
+  unit?: string;
+  updated_at_ms: number;
+}
 
 export interface RosterConfig {
   mode: RosterMode;
@@ -27,10 +55,15 @@ export interface ModeSummaryApproval {
   abstain: number;
   approval_pct: number | null;
   passed: boolean | null;
+  pass_pct?: number;
+  pass_op?: PassOperator;
+  has_abstain?: boolean;
 }
 
 export interface ModeSummaryRating {
   average: number | null;
+  total_score?: number | null;
+  unit?: string;
 }
 
 export interface ModeSummaryQuiz {
@@ -55,6 +88,7 @@ export interface PollItemHost {
   counts: number[];
   total: number;
   mode: PollMode;
+  mode_meta?: CustomModeSpec | null;
   correct_choice: number | null;
   mode_summary: ModeSummary;
 }
@@ -123,12 +157,14 @@ export interface HostStateResponse {
   supports_open_join: boolean;
   supports_rotate_join_code: boolean;
   supports_roster: boolean;
+  supports_custom_modes: boolean;
   open_join_remaining_ms: number;
   open_join_until_ms: number | null;
   history_count: number;
   devices: DeviceStatus[];
   roster: RosterConfig;
   active_roster: ActiveRosterState | null;
+  custom_modes: CustomMode[];
   cloud_mode: true;
   readonly_stage: boolean;
   ws_url: string;
@@ -161,6 +197,7 @@ export interface ReportQuestion {
   counts: number[];
   total: number;
   mode: PollMode;
+  mode_meta?: CustomModeSpec | null;
   correct_choice: number | null;
   mode_summary: ModeSummary;
 }
@@ -194,6 +231,7 @@ export interface LibraryQuestion {
   title: string;
   options: string[];
   mode: PollMode;
+  mode_meta?: CustomModeSpec | null;
   correct_choice: number | null;
   revision: number;
 }
@@ -212,5 +250,7 @@ export interface ParsedQuestion {
   title: string;
   optionsJson: string;
   mode: PollMode;
+  modeMeta: CustomModeSpec | null;
+  modeMetaJson: string | null;
   correctChoice: number | null;
 }

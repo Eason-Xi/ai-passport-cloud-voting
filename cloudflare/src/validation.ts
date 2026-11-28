@@ -1,11 +1,24 @@
 import fontCoverage from "../public/font-coverage.json";
-import type { ModeSummary, ParsedQuestion, PollMode, PollReportDetail } from "./types.js";
+import type {
+  CustomMode,
+  CustomModeSpec,
+  ModeSummary,
+  ParsedQuestion,
+  PassOperator,
+  PollMode,
+  PollReportDetail,
+} from "./types.js";
 
 export const DEFAULT_DEVICE_LIMIT = 10;
 export const MAX_DEVICE_LIMIT = 200;
 export const MAX_ALIAS_LENGTH = 20;
+export const MAX_CUSTOM_MODES = 30;
+export const MAX_CUSTOM_MODE_NAME = 20;
+export const MAX_CUSTOM_MODE_GUIDE = 80;
+export const MAX_CUSTOM_MODE_UNIT = 6;
 export const MAX_MESSAGE_BYTES = 4096;
 export const MAX_ADMIN_BODY_BYTES = 128 * 1024;
+export const MAX_POLL_OPTIONS = 10;
 export const MAX_BATCH_POLLS = 50;
 export const MAX_DEADLINE_MS = 253402300799999; // 公历 9999 年末的 Unix 毫秒数
 export const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 天
@@ -105,31 +118,296 @@ export function readDeadline(data: Record<string, unknown>, now: number): number
   return null;
 }
 
-export function readQuestion(data: unknown): ParsedQuestion {
+const BUILTIN_MODE_NAMES = new Set(Object.values(MODE_LABELS).map((v) => v.toLowerCase()));
+
+function cleanPlainText(raw: unknown, minChars: number, maxChars: number, fieldName: string): string {
+  if (typeof raw !== "string") {
+    throw new ValidationError(`${fieldName}必须是文字`);
+  }
+  const text = raw.trim();
+  const len = Array.from(text).length;
+  if (len < minChars || len > maxChars) {
+    throw new ValidationError(
+      minChars === 0 ? `${fieldName}最多 ${maxChars} 个字符` : `${fieldName}须为 ${minChars}～${maxChars} 个字符`,
+    );
+  }
+  for (const ch of text) {
+    const code = ch.charCodeAt(0);
+    if (code < 32 || code === 127) {
+      throw new ValidationError(`${fieldName}不能包含换行或控制字符`);
+    }
+  }
+  return text;
+}
+
+function readPassPct(raw: unknown): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0 || raw > 100) {
+    throw new ValidationError("通过线须为大于 0 且不超过 100 的百分比数值");
+  }
+  return Math.round(raw * 10) / 10;
+}
+
+function readPassOp(raw: unknown): PassOperator {
+  if (raw === "gt" || raw === "gte") return raw;
+  throw new ValidationError("通过线判定方式无效");
+}
+
+function readWeights(raw: unknown, optionCount: number): number[] {
+  if (!Array.isArray(raw) || raw.length !== optionCount) {
+    throw new ValidationError(`需要为全部 ${optionCount} 个选项设置分值`);
+  }
+  return raw.map((item, idx) => {
+    if (typeof item !== "number" || !Number.isFinite(item) || item < -1000 || item > 1000) {
+      throw new ValidationError(`第 ${idx + 1} 个选项的分值须为 -1000～1000 之间的数字`);
+    }
+    return Math.round(item * 100) / 100;
+  });
+}
+
+export interface ParsedCustomModeInput {
+  name: string;
+  guide: string;
+  base_kind: PollMode;
+  fixed_options: string[] | null;
+  rule_config: {
+    yes_index?: number;
+    abstain_index?: number | null;
+    pass_pct?: number;
+    pass_op?: PassOperator;
+    weights?: number[];
+    unit?: string;
+  };
+}
+
+export function parseCustomModeInput(data: Record<string, unknown>): ParsedCustomModeInput {
+  const name = cleanPlainText(data.name, 1, MAX_CUSTOM_MODE_NAME, "模式名称");
+  if (BUILTIN_MODE_NAMES.has(name.toLowerCase())) {
+    throw new ValidationError("模式名称不能与内置投票模式重名");
+  }
+  const guide =
+    data.guide === undefined || data.guide === null || data.guide === ""
+      ? ""
+      : cleanPlainText(data.guide, 0, MAX_CUSTOM_MODE_GUIDE, "模式说明");
+
+  const rawBase = data.base_kind;
+  if (typeof rawBase !== "string" || !(rawBase in MODE_LABELS)) {
+    throw new ValidationError("基础统计类型无效");
+  }
+  const baseKind = rawBase as PollMode;
+
+  let fixedOptions: string[] | null = null;
+  const rawFixed = data.fixed_options;
+  const requiresFixed = baseKind === "approval" || baseKind === "rating";
+  if (requiresFixed || (rawFixed !== undefined && rawFixed !== null)) {
+    if (!Array.isArray(rawFixed) || rawFixed.length < 2 || rawFixed.length > MAX_POLL_OPTIONS) {
+      throw new ValidationError(
+        requiresFixed
+          ? `该统计类型须预设 2～${MAX_POLL_OPTIONS} 个固定选项`
+          : `预设选项须为 2～${MAX_POLL_OPTIONS} 项`,
+      );
+    }
+    fixedOptions = rawFixed.map((item) => supportedText(item, 24, "预设选项"));
+    if (new Set(fixedOptions).size !== fixedOptions.length) {
+      throw new ValidationError("预设选项不能重复");
+    }
+  }
+
+  const ruleConfig: ParsedCustomModeInput["rule_config"] = {};
+  if (baseKind === "approval") {
+    const count = fixedOptions!.length;
+    const yesIndex = data.yes_index === undefined ? 0 : data.yes_index;
+    if (!isStrictInt(yesIndex) || yesIndex < 0 || yesIndex >= count) {
+      throw new ValidationError("请选择有效的「赞成/通过」选项");
+    }
+    const rawAbstain = data.abstain_index === undefined ? null : data.abstain_index;
+    let abstainIndex: number | null = null;
+    if (rawAbstain !== null) {
+      if (!isStrictInt(rawAbstain) || rawAbstain < 0 || rawAbstain >= count) {
+        throw new ValidationError("弃权选项下标无效");
+      }
+      if (rawAbstain === yesIndex) {
+        throw new ValidationError("弃权项不能与赞成项相同");
+      }
+      if (count < 3) {
+        throw new ValidationError("仅有 2 个选项时不能设置弃权项");
+      }
+      abstainIndex = rawAbstain;
+    }
+    const passPct = readPassPct(data.pass_pct === undefined ? 50 : data.pass_pct);
+    const passOp = readPassOp(data.pass_op === undefined ? "gt" : data.pass_op);
+    if (passPct === 100 && passOp === "gt") {
+      throw new ValidationError("100% 通过线请选用「达到（≥）」判定");
+    }
+    ruleConfig.yes_index = yesIndex;
+    ruleConfig.abstain_index = abstainIndex;
+    ruleConfig.pass_pct = passPct;
+    ruleConfig.pass_op = passOp;
+  } else if (baseKind === "rating") {
+    ruleConfig.weights = readWeights(data.weights, fixedOptions!.length);
+    ruleConfig.unit =
+      data.unit === undefined || data.unit === null
+        ? "分"
+        : cleanPlainText(data.unit, 0, MAX_CUSTOM_MODE_UNIT, "分值单位");
+  }
+
+  return {
+    name,
+    guide,
+    base_kind: baseKind,
+    fixed_options: fixedOptions,
+    rule_config: ruleConfig,
+  };
+}
+
+export function customModeToSpec(custom: CustomMode): CustomModeSpec {
+  const spec: CustomModeSpec = {
+    id: custom.id,
+    name: custom.name,
+    base_kind: custom.base_kind,
+  };
+  if (custom.base_kind === "approval") {
+    spec.yes_index = custom.yes_index ?? 0;
+    spec.abstain_index = custom.abstain_index ?? null;
+    spec.pass_pct = custom.pass_pct ?? 50;
+    spec.pass_op = custom.pass_op ?? "gt";
+  } else if (custom.base_kind === "rating") {
+    spec.weights = custom.weights ? [...custom.weights] : [];
+    spec.unit = custom.unit ?? "分";
+  }
+  return spec;
+}
+
+export function validateModeMeta(raw: unknown, expectedMode: PollMode, optionCount: number): CustomModeSpec {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new ValidationError("自定义模式快照格式无效");
+  }
+  const obj = raw as Record<string, unknown>;
+  const id = typeof obj.id === "string" && /^[0-9a-f]{16}$/.test(obj.id) ? obj.id : "0000000000000000";
+  const name = cleanPlainText(obj.name, 1, MAX_CUSTOM_MODE_NAME, "模式名称");
+  const spec: CustomModeSpec = { id, name, base_kind: expectedMode };
+
+  if (expectedMode === "approval") {
+    const yesIndex = obj.yes_index === undefined ? 0 : obj.yes_index;
+    if (!isStrictInt(yesIndex) || yesIndex < 0 || yesIndex >= optionCount) {
+      throw new ValidationError("自定义表决模式的赞成项配置无效");
+    }
+    const rawAbstain = obj.abstain_index === undefined ? null : obj.abstain_index;
+    let abstainIndex: number | null = null;
+    if (rawAbstain !== null) {
+      if (!isStrictInt(rawAbstain) || rawAbstain < 0 || rawAbstain >= optionCount || rawAbstain === yesIndex || optionCount < 3) {
+        throw new ValidationError("自定义表决模式的弃权项配置无效");
+      }
+      abstainIndex = rawAbstain;
+    }
+    const passPct = readPassPct(obj.pass_pct === undefined ? 50 : obj.pass_pct);
+    const passOp = readPassOp(obj.pass_op === undefined ? "gt" : obj.pass_op);
+    if (passPct === 100 && passOp === "gt") {
+      throw new ValidationError("100% 通过线请选用「达到（≥）」判定");
+    }
+    spec.yes_index = yesIndex;
+    spec.abstain_index = abstainIndex;
+    spec.pass_pct = passPct;
+    spec.pass_op = passOp;
+  } else if (expectedMode === "rating") {
+    spec.weights = readWeights(obj.weights, optionCount);
+    spec.unit =
+      obj.unit === undefined || obj.unit === null
+        ? "分"
+        : cleanPlainText(obj.unit, 0, MAX_CUSTOM_MODE_UNIT, "分值单位");
+  }
+  return spec;
+}
+
+export function readQuestion(
+  data: unknown,
+  customModeLookup?: (id: string) => CustomMode | null,
+): ParsedQuestion {
   if (!data || typeof data !== "object" || Array.isArray(data)) {
     throw new ValidationError("题目格式无效");
   }
   const obj = data as Record<string, unknown>;
   const title = supportedText(obj.title, 60, "题目");
-  const rawMode = obj.mode === undefined ? "single" : obj.mode;
-  if (typeof rawMode !== "string" || !(rawMode in MODE_LABELS)) {
-    throw new ValidationError("投票模式无效");
-  }
-  const mode = rawMode as PollMode;
-  const fixed = FIXED_OPTIONS[mode];
+
+  let mode: PollMode;
   let options: string[];
-  if (fixed) {
-    options = [...fixed];
-  } else {
+  let modeMeta: CustomModeSpec | null = null;
+
+  const rawCustomId = obj.custom_mode_id;
+  if (typeof rawCustomId === "string" && rawCustomId.trim() !== "") {
+    if (!/^[0-9a-f]{16}$/.test(rawCustomId)) {
+      throw new ValidationError("自定义模式编号无效");
+    }
+    const found = customModeLookup ? customModeLookup(rawCustomId) : null;
+    if (found) {
+      mode = found.base_kind;
+      if (found.fixed_options) {
+        options = [...found.fixed_options];
+      } else {
+        const rawOptions = obj.options;
+        if (!Array.isArray(rawOptions) || rawOptions.length < 2 || rawOptions.length > MAX_POLL_OPTIONS) {
+          throw new ValidationError(`需要 2～${MAX_POLL_OPTIONS} 个选项`);
+        }
+        options = rawOptions.map((item) => supportedText(item, 24, "选项"));
+        if (new Set(options).size !== options.length) {
+          throw new ValidationError("选项不能重复");
+        }
+      }
+      modeMeta = customModeToSpec(found);
+    } else if (obj.mode_meta) {
+      // 原自定义模式已删除但从题库复用快照时，继续完整支持
+      const rawMode = obj.mode === undefined ? "single" : obj.mode;
+      if (typeof rawMode !== "string" || !(rawMode in MODE_LABELS)) {
+        throw new ValidationError("投票模式无效");
+      }
+      mode = rawMode as PollMode;
+      const rawOptions = obj.options;
+      if (!Array.isArray(rawOptions) || rawOptions.length < 2 || rawOptions.length > MAX_POLL_OPTIONS) {
+        throw new ValidationError(`需要 2～${MAX_POLL_OPTIONS} 个选项`);
+      }
+      options = rawOptions.map((item) => supportedText(item, 24, "选项"));
+      if (new Set(options).size !== options.length) {
+        throw new ValidationError("选项不能重复");
+      }
+      modeMeta = validateModeMeta(obj.mode_meta, mode, options.length);
+    } else {
+      throw new ValidationError("所选自定义投票模式不存在或已被删除，请重新选择模式");
+    }
+  } else if (obj.mode_meta !== undefined && obj.mode_meta !== null) {
+    const rawMode = obj.mode === undefined ? "single" : obj.mode;
+    if (typeof rawMode !== "string" || !(rawMode in MODE_LABELS)) {
+      throw new ValidationError("投票模式无效");
+    }
+    mode = rawMode as PollMode;
     const rawOptions = obj.options;
-    if (!Array.isArray(rawOptions) || rawOptions.length < 2 || rawOptions.length > 6) {
-      throw new ValidationError("需要 2～6 个选项");
+    if (!Array.isArray(rawOptions) || rawOptions.length < 2 || rawOptions.length > MAX_POLL_OPTIONS) {
+      throw new ValidationError(`需要 2～${MAX_POLL_OPTIONS} 个选项`);
     }
     options = rawOptions.map((item) => supportedText(item, 24, "选项"));
     if (new Set(options).size !== options.length) {
       throw new ValidationError("选项不能重复");
     }
+    modeMeta = validateModeMeta(obj.mode_meta, mode, options.length);
+  } else {
+    const rawMode = obj.mode === undefined ? "single" : obj.mode;
+    if (typeof rawMode !== "string" || !(rawMode in MODE_LABELS)) {
+      throw new ValidationError("投票模式无效");
+    }
+    mode = rawMode as PollMode;
+    const fixed = FIXED_OPTIONS[mode];
+    if (fixed) {
+      options = [...fixed];
+    } else {
+      const rawOptions = obj.options;
+      if (!Array.isArray(rawOptions) || rawOptions.length < 2 || rawOptions.length > MAX_POLL_OPTIONS) {
+        throw new ValidationError(`需要 2～${MAX_POLL_OPTIONS} 个选项`);
+      }
+      options = rawOptions.map((item) => supportedText(item, 24, "选项"));
+      if (new Set(options).size !== options.length) {
+        throw new ValidationError("选项不能重复");
+      }
+    }
   }
+
   let correctChoice: number | null = null;
   if (mode === "quiz") {
     const rawCorrect = obj.correct_choice;
@@ -142,26 +420,60 @@ export function readQuestion(data: unknown): ParsedQuestion {
     title,
     optionsJson: JSON.stringify(options),
     mode,
+    modeMeta,
+    modeMetaJson: modeMeta ? JSON.stringify(modeMeta) : null,
     correctChoice,
   };
 }
 
-export function modeSummary(mode: PollMode, correctChoice: number | null, counts: number[]): ModeSummary {
+export function modeSummary(
+  mode: PollMode,
+  correctChoice: number | null,
+  counts: number[],
+  modeMeta: CustomModeSpec | null = null,
+): ModeSummary {
+  const total = counts.reduce((sum, n) => sum + n, 0);
   if (mode === "approval") {
-    const [yes = 0, no = 0, abstain = 0] = counts;
-    const valid = yes + no;
+    const yesIndex = modeMeta?.yes_index ?? 0;
+    const abstainIndex = modeMeta && "abstain_index" in modeMeta ? (modeMeta.abstain_index ?? null) : 2;
+    const passPct = modeMeta?.pass_pct ?? 50;
+    const passOp = modeMeta?.pass_op ?? "gt";
+    const yes = counts[yesIndex] ?? 0;
+    const abstain = abstainIndex !== null ? (counts[abstainIndex] ?? 0) : 0;
+    const valid = Math.max(0, total - abstain);
+    const no = Math.max(0, valid - yes);
+    const approvalPct = valid > 0 ? (100 * yes) / valid : null;
+    const passed =
+      approvalPct !== null
+        ? passOp === "gte"
+          ? approvalPct + 1e-9 >= passPct
+          : approvalPct > passPct + 1e-9
+        : null;
     return {
       yes,
       no,
       abstain,
-      approval_pct: valid > 0 ? (100 * yes) / valid : null,
-      passed: valid > 0 ? yes > no : null,
+      approval_pct: approvalPct,
+      passed,
+      ...(modeMeta ? { pass_pct: passPct, pass_op: passOp, has_abstain: abstainIndex !== null } : {}),
     };
   }
-  const total = counts.reduce((sum, n) => sum + n, 0);
   if (mode === "rating") {
-    const weighted = counts.reduce((sum, count, idx) => sum + (idx + 1) * count, 0);
-    return { average: total > 0 ? weighted / total : null };
+    const weights = modeMeta?.weights;
+    const weighted = counts.reduce(
+      (sum, count, idx) => sum + (weights ? (weights[idx] ?? idx + 1) : idx + 1) * count,
+      0,
+    );
+    const average = total > 0 ? weighted / total : null;
+    return {
+      average,
+      ...(modeMeta
+        ? {
+            total_score: total > 0 ? Math.round(weighted * 100) / 100 : null,
+            unit: modeMeta.unit ?? "分",
+          }
+        : {}),
+    };
   }
   if (mode === "quiz") {
     const correct = correctChoice !== null ? (counts[correctChoice] ?? 0) : 0;
@@ -307,16 +619,37 @@ export function formatReportCsv(report: PollReportDetail): string {
     const answer = correctChoice !== null ? String.fromCharCode(65 + correctChoice) : "";
     let stats = "";
     if (mode === "approval") {
-      const s = question.mode_summary as { approval_pct: number | null; passed: boolean | null };
+      const s = question.mode_summary as {
+        approval_pct: number | null;
+        passed: boolean | null;
+        pass_pct?: number;
+        pass_op?: PassOperator;
+        has_abstain?: boolean;
+      };
       if (s.approval_pct === null) {
         stats = "无有效表决票";
       } else {
         const outcome = s.passed ? "通过" : "未通过";
-        stats = `${outcome} · 赞成率 ${s.approval_pct.toFixed(1)}%（不计弃权）`;
+        const abstainNote = s.has_abstain === false ? "" : "（不计弃权）";
+        const thresholdNote =
+          s.pass_pct !== undefined ? ` · 阈值 ${s.pass_op === "gte" ? "≥" : ">"}${s.pass_pct}%` : "";
+        stats = `${outcome} · 赞成率 ${s.approval_pct.toFixed(1)}%${abstainNote}${thresholdNote}`;
       }
     } else if (mode === "rating") {
-      const s = question.mode_summary as { average: number | null };
-      stats = s.average !== null ? `平均 ${s.average.toFixed(2)} 分` : "暂无评分";
+      const s = question.mode_summary as {
+        average: number | null;
+        total_score?: number | null;
+        unit?: string;
+      };
+      const unit = s.unit ?? "分";
+      const suffix = unit ? ` ${unit}` : "";
+      if (s.average === null) {
+        stats = "暂无评分";
+      } else {
+        const totalPart =
+          s.total_score !== undefined && s.total_score !== null ? ` · 总计 ${s.total_score}${suffix}` : "";
+        stats = `平均 ${s.average.toFixed(2)}${suffix}${totalPart}`;
+      }
     } else if (mode === "quiz") {
       const s = question.mode_summary as { correct_count: number; correct_pct: number | null };
       stats =
@@ -324,7 +657,8 @@ export function formatReportCsv(report: PollReportDetail): string {
           ? `答对 ${s.correct_count} 人 · 正确率 ${s.correct_pct.toFixed(1)}%`
           : "暂无作答";
     }
-    const extra = [MODE_LABELS[mode], answer, stats, rosterLabel];
+    const modeLabel = question.mode_meta?.name || MODE_LABELS[mode];
+    const extra = [modeLabel, answer, stats, rosterLabel];
     question.options.forEach((option, i) => {
       const count = question.counts[i] ?? 0;
       const percent = total > 0 ? (100 * count) / total : 0;

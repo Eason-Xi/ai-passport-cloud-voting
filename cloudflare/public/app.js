@@ -3,8 +3,10 @@ const $ = (id) => document.getElementById(id);
 const pageParams = new URLSearchParams(location.search);
 const stageView = pageParams.get("view") === "stage";
 const stageToken = pageParams.get("stage_token") || "";
+const guestStageRequested = pageParams.get("guest") === "1";
 
 let state = null;
+let guestMode = false;
 let authRequired = false;
 let authCapabilities = null;
 let authMode = "email";
@@ -21,6 +23,8 @@ let editingPoll = null;
 let editingAliasDevice = null;
 let deviceLimitDirty = false;
 let renderedDevices = null;
+let renderedCustomModesKey = null;
+let lastActionResult = null;
 let stageLight = false;
 let stageMaskCounts = true;
 let lastPollId = null;
@@ -61,22 +65,72 @@ const beijingTime = new Intl.DateTimeFormat("zh-CN", {
   hourCycle: "h23",
 });
 
+function getCustomModes() {
+  return Array.isArray(state?.custom_modes) ? state.custom_modes : [];
+}
+
+function findCustomMode(id) {
+  return getCustomModes().find((m) => m.id === id) || null;
+}
+
+function describeCustomModeRule(m) {
+  if (m.base_kind === "approval") {
+    const op = m.pass_op === "gte" ? "达到" : "超过";
+    const yesName = m.fixed_options?.[m.yes_index ?? 0] || "赞成项";
+    const absName = m.abstain_index != null ? m.fixed_options?.[m.abstain_index] : null;
+    const absText = absName ? `（不计「${absName}」）` : "（无弃权项）";
+    return `表决 · 「${yesName}」${op} ${m.pass_pct ?? 50}% 通过${absText}`;
+  }
+  if (m.base_kind === "rating") {
+    const unit = m.unit ?? "分";
+    const weights = Array.isArray(m.weights) ? m.weights : [];
+    const rangeText = weights.length ? `${Math.min(...weights)}～${Math.max(...weights)}${unit}` : "";
+    return `加权评分${rangeText ? ` · ${rangeText}` : ""}`;
+  }
+  if (m.base_kind === "quiz") {
+    return m.fixed_options ? `测验 · 预设 ${m.fixed_options.length} 项` : "测验 · 自由选项";
+  }
+  return m.fixed_options ? `单选 · 预设 ${m.fixed_options.length} 项` : "单选 · 自由选项";
+}
+
 function modeResult(poll) {
   const stats = poll.mode_summary;
+  const meta = poll.mode_meta || null;
+  if (poll.mode === "single") {
+    return meta?.name ? `模式 · ${meta.name}` : "";
+  }
   if (!stats) return "";
   if (poll.mode === "approval") {
-    if (stats.approval_pct === null) return "表决 · 暂无赞成或反对票";
+    const label = meta?.name || "表决";
+    const hasAbstain = stats.has_abstain !== false;
+    const abstainNote = hasAbstain ? "（不计弃权）" : "";
+    if (stats.approval_pct === null) {
+      return `${label} · 暂无有效表决票`;
+    }
     const prefix = stats.passed ? "" : "未";
     const status = poll.phase === "open" ? `当前${prefix}达到通过线` : `${prefix}通过`;
-    return `表决 · 赞成率 ${stats.approval_pct.toFixed(1)}%（不计弃权） · ${status}`;
+    const thresholdNote =
+      stats.pass_pct !== undefined
+        ? `（${stats.pass_op === "gte" ? "≥" : ">"}${stats.pass_pct}%）`
+        : "";
+    const yesName = meta && typeof meta.yes_index === "number" ? poll.options?.[meta.yes_index] : null;
+    const rateLabel = yesName && yesName !== "赞成" ? `「${yesName}」占比` : "赞成率";
+    return `${label} · ${rateLabel} ${stats.approval_pct.toFixed(1)}%${abstainNote} · ${status}${thresholdNote}`;
   }
   if (poll.mode === "rating") {
-    return stats.average === null
-      ? "评分 · 暂无评分"
-      : `评分 · 平均 ${stats.average.toFixed(2)} 分`;
+    const label = meta?.name || "评分";
+    const unit = stats.unit ?? meta?.unit ?? "分";
+    const suffix = unit ? ` ${unit}` : "";
+    if (stats.average === null) return `${label} · 暂无评分`;
+    const totalPart =
+      stats.total_score !== undefined && stats.total_score !== null
+        ? ` · 总计 ${stats.total_score}${suffix}`
+        : "";
+    return `${label} · 平均 ${stats.average.toFixed(2)}${suffix}${totalPart}`;
   }
   if (poll.mode === "quiz") {
-    const answer = `正确答案 ${String.fromCharCode(65 + poll.correct_choice)} · ${poll.options[poll.correct_choice]}`;
+    const modePrefix = meta?.name ? `${meta.name} · ` : "";
+    const answer = `${modePrefix}正确答案 ${String.fromCharCode(65 + poll.correct_choice)} · ${poll.options[poll.correct_choice]}`;
     if (stats.correct_pct === null) return `${answer} · 暂无作答`;
     return `${answer} · 答对 ${stats.correct_count} 人 · 正确率 ${stats.correct_pct.toFixed(1)}%`;
   }
@@ -552,9 +606,15 @@ function historyEntry(report) {
     entry.dataset.loaded = "loading";
     body.textContent = "正在读取统计…";
     try {
-      const response = await fetch(`/api/history/${report.id}`, { cache: "no-store" });
-      if (!response.ok) throw Error();
-      const detail = await response.json();
+      let detail;
+      if (guestMode) {
+        detail = getGuestReportDetail(report.id);
+        if (!detail) throw Error();
+      } else {
+        const response = await fetch(`/api/history/${report.id}`, { cache: "no-store" });
+        if (!response.ok) throw Error();
+        detail = await response.json();
+      }
       body.replaceChildren();
 
       const toolbar = document.createElement("div");
@@ -575,10 +635,15 @@ function historyEntry(report) {
 
       const download = document.createElement("a");
       download.className = "mini-tool";
-      download.href = `/api/history/${report.id}/csv`;
-      download.download = "";
+      download.href = guestMode ? "#history" : `/api/history/${report.id}/csv`;
+      if (!guestMode) download.download = "";
       download.textContent = "下载统计 CSV";
       download.onclick = async (ev) => {
+        if (guestMode) {
+          ev.preventDefault();
+          promptGuestReadonly();
+          return;
+        }
         if (!window.pywebview?.api?.save_csv) return;
         ev.preventDefault();
         try {
@@ -598,14 +663,28 @@ function historyEntry(report) {
       reuseBtn.type = "button";
       reuseBtn.className = "mini-tool";
       reuseBtn.textContent = "复用本场题目";
-      reuseBtn.onclick = () => loadQuestionsIntoEditor(detail.questions);
+      reuseBtn.disabled = guestMode;
+      reuseBtn.onclick = () => {
+        if (guestMode) {
+          promptGuestReadonly();
+          return;
+        }
+        loadQuestionsIntoEditor(detail.questions);
+      };
 
       const deleteBtn = document.createElement("button");
       deleteBtn.type = "button";
       deleteBtn.className = "mini-tool history-delete-button";
       deleteBtn.hidden = !state?.supports_history_delete;
+      deleteBtn.disabled = guestMode;
       deleteBtn.textContent = "删除记录";
-      deleteBtn.onclick = () => confirmHistoryDelete(report);
+      deleteBtn.onclick = () => {
+        if (guestMode) {
+          promptGuestReadonly();
+          return;
+        }
+        confirmHistoryDelete(report);
+      };
 
       tools.append(download, reuseBtn, deleteBtn);
       toolbar.append(times, tools);
@@ -660,6 +739,14 @@ async function loadHistory(before = null) {
   const list = $("history-list");
   $("history-more").disabled = true;
   $("history-retry").hidden = true;
+  if (guestMode) {
+    const reports = getGuestHistoryList();
+    list.replaceChildren(...reports.map((report) => historyEntry(report)));
+    historyBefore = null;
+    $("history-more").hidden = true;
+    $("history-status").textContent = "";
+    return;
+  }
   try {
     const response = await fetch("/api/history" + (before ? `?before=${before}` : ""), {
       cache: "no-store",
@@ -709,13 +796,106 @@ function findUnsupportedChars(texts) {
   ];
 }
 
+function resolveCardMode(card, rawValue) {
+  const value = rawValue ?? card.querySelector(".mode-select").value;
+  if (value.startsWith("custom:")) {
+    const id = value.slice(7);
+    const custom = findCustomMode(id);
+    if (custom) {
+      return {
+        value,
+        baseKind: custom.base_kind,
+        customId: custom.id,
+        customMode: custom,
+        modeMeta: null,
+        options: custom.fixed_options || null,
+        guide: custom.guide || describeCustomModeRule(custom),
+      };
+    }
+  }
+  if (value.startsWith("snapshot:") && card._snapshotModeMeta) {
+    const snap = card._snapshotModeMeta;
+    return {
+      value,
+      baseKind: snap.base_kind || "single",
+      customId: null,
+      customMode: null,
+      modeMeta: snap,
+      options: Array.isArray(card._snapshotOptions) ? card._snapshotOptions : null,
+      guide: `已保存的自定义规则「${snap.name}」（原模式已删除，仍可直接发起）`,
+    };
+  }
+  const baseKind = voteModes[value] ? value : "single";
+  return {
+    value: baseKind,
+    baseKind,
+    customId: null,
+    customMode: null,
+    modeMeta: null,
+    options: voteModes[baseKind].options || null,
+    guide: voteModes[baseKind].guide,
+  };
+}
+
+function syncModeSelect(select, card) {
+  const prev = select.value || "single";
+  select.replaceChildren();
+
+  const builtins = [
+    ["single", "普通单选"],
+    ["approval", "赞成 / 反对 / 弃权"],
+    ["rating", "五分评分"],
+    ["quiz", "答题测验"],
+  ];
+  builtins.forEach(([val, label]) => select.add(new Option(label, val)));
+
+  const customs = getCustomModes();
+  if (customs.length) {
+    const group = document.createElement("optgroup");
+    group.label = "我的自定义模式";
+    customs.forEach((m) => {
+      group.append(new Option(m.name, `custom:${m.id}`));
+    });
+    select.append(group);
+  }
+
+  if (card._snapshotModeMeta) {
+    const snap = card._snapshotModeMeta;
+    const snapVal = `snapshot:${snap.id}`;
+    select.add(new Option(`${snap.name}（已保存规则）`, snapVal));
+  }
+
+  if (state?.supports_custom_modes) {
+    const manageOpt = new Option("＋ 新建 / 管理自定义模式…", "__manage_custom__");
+    select.add(manageOpt);
+  }
+
+  const exists = [...select.options].some((o) => o.value === prev && prev !== "__manage_custom__");
+  if (exists) {
+    select.value = prev;
+    if (prev.startsWith("custom:")) {
+      updateQuestionMode(card);
+    }
+  } else {
+    select.value = "single";
+    updateQuestionMode(card);
+  }
+}
+
+function syncAllModeSelects() {
+  document.querySelectorAll(".draft-question").forEach((card) => {
+    const select = card.querySelector(".mode-select");
+    if (select) syncModeSelect(select, card);
+  });
+}
+
 function checkCardFont(card) {
   const warn = card.querySelector(".card-font-warn");
   if (!warn) return;
-  const mode = card.querySelector(".mode-select").value;
+  const resolved = resolveCardMode(card);
   const title = card.querySelector("textarea").value;
-  const opts = voteModes[mode]?.options
-    ? []
+  const opts = resolved.options
+    ? resolved.options
     : [...card.querySelectorAll(".options input")].map((i) => i.value);
   const bad = findUnsupportedChars([title, ...opts]);
   if (!bad.length) {
@@ -733,10 +913,11 @@ function checkCardFont(card) {
   );
 }
 
+const MAX_POLL_OPTIONS = 10;
 let optionSerial = 0;
 function addOption(card, value = "", focus = false) {
   const options = card.querySelector(".options");
-  if (options.children.length >= 6) return;
+  if (options.children.length >= MAX_POLL_OPTIONS) return;
   const row = document.createElement("div");
   row.className = "option";
   row.dataset.choice = String(++optionSerial);
@@ -766,7 +947,7 @@ function addOption(card, value = "", focus = false) {
       event.preventDefault();
       const rows = [...options.children];
       const idx = rows.indexOf(row);
-      if (idx === rows.length - 1 && rows.length < 6) {
+      if (idx === rows.length - 1 && rows.length < MAX_POLL_OPTIONS) {
         addOption(card, "", true);
       } else if (idx < rows.length - 1) {
         rows[idx + 1].querySelector("input").focus();
@@ -832,7 +1013,7 @@ function labelOptions(card) {
     remove.disabled = rows.length <= 2;
     remove.setAttribute("aria-label", `删除选项 ${label}`);
   });
-  card.querySelector(".add-option").disabled = rows.length >= 6;
+  card.querySelector(".add-option").disabled = rows.length >= MAX_POLL_OPTIONS;
   updateCorrectOptions(card);
 }
 
@@ -840,6 +1021,15 @@ function updateCorrectOptions(card) {
   const select = card.querySelector(".correct-choice");
   const selected = select.value;
   select.replaceChildren(new Option("请选择正确选项", ""));
+  const resolved = resolveCardMode(card);
+  if (resolved.options) {
+    resolved.options.forEach((optText, i) => {
+      const item = new Option(`${String.fromCharCode(65 + i)} · ${optText}`, `fixed:${i}`);
+      select.add(item);
+      if (selected === item.value) select.value = selected;
+    });
+    return;
+  }
   [...card.querySelectorAll(".options .option")].forEach((row, i) => {
     const value = row.querySelector("input").value.trim();
     const item = new Option(
@@ -853,26 +1043,47 @@ function updateCorrectOptions(card) {
 }
 
 function updateQuestionMode(card) {
-  const mode = card.querySelector(".mode-select").value;
-  const config = voteModes[mode];
+  const select = card.querySelector(".mode-select");
+  if (select.value === "__manage_custom__") {
+    select.value = card.dataset.prevMode || "single";
+    openCustomModesDialog(card);
+    return;
+  }
+  card.dataset.prevMode = select.value;
+  if (!select.value.startsWith("snapshot:")) {
+    card._snapshotModeMeta = null;
+    card._snapshotOptions = null;
+  }
+
+  const resolved = resolveCardMode(card);
   const fixed = card.querySelector(".fixed-options");
   const custom = card.querySelector(".custom-options");
-  card.querySelector(".mode-guide").textContent = config.guide;
-  fixed.hidden = !config.options;
-  custom.hidden = !!config.options;
+  card.querySelector(".mode-guide").textContent = resolved.guide;
+  fixed.hidden = !resolved.options;
+  custom.hidden = !!resolved.options;
   custom.querySelectorAll("input").forEach((input) => {
     input.disabled = custom.hidden;
   });
-  const items = (config.options || []).map((label) => {
+  const cm = resolved.customMode || resolved.modeMeta;
+  const items = (resolved.options || []).map((label, idx) => {
     const item = document.createElement("li");
-    item.textContent = label;
+    let display = label;
+    if (resolved.baseKind === "rating" && cm?.weights && typeof cm.weights[idx] === "number") {
+      const unit = cm.unit ?? "分";
+      display = `${label}（${cm.weights[idx]}${unit}）`;
+    } else if (resolved.baseKind === "approval" && cm) {
+      if (idx === (cm.yes_index ?? 0)) display = `${label}（赞成）`;
+      else if (cm.abstain_index != null && idx === cm.abstain_index) display = `${label}（弃权）`;
+    }
+    item.textContent = display;
     return item;
   });
   fixed.querySelector("ul").replaceChildren(...items);
   const answer = card.querySelector(".correct-choice");
-  answer.parentElement.hidden = mode !== "quiz";
-  answer.disabled = mode !== "quiz";
-  answer.required = mode === "quiz";
+  answer.parentElement.hidden = resolved.baseKind !== "quiz";
+  answer.disabled = resolved.baseKind !== "quiz";
+  answer.required = resolved.baseKind === "quiz";
+  updateCorrectOptions(card);
   checkCardFont(card);
 }
 
@@ -880,17 +1091,44 @@ function fillQuestionCard(card, question) {
   const title = card.querySelector("textarea");
   title.value = question.title || "";
   title.oninput();
-  const mode = voteModes[question.mode] ? question.mode : "single";
-  card.querySelector(".mode-select").value = mode;
+
+  const select = card.querySelector(".mode-select");
+  card._snapshotModeMeta = null;
+  card._snapshotOptions = null;
+
+  let targetModeValue = voteModes[question.mode] ? question.mode : "single";
+  if (question.mode_meta && typeof question.mode_meta === "object") {
+    const existing = question.mode_meta.id ? findCustomMode(question.mode_meta.id) : null;
+    if (existing) {
+      targetModeValue = `custom:${existing.id}`;
+    } else {
+      card._snapshotModeMeta = question.mode_meta;
+      const needsFixed =
+        question.mode_meta.base_kind === "approval" || question.mode_meta.base_kind === "rating";
+      card._snapshotOptions = needsFixed && Array.isArray(question.options) ? [...question.options] : null;
+      targetModeValue = `snapshot:${question.mode_meta.id || "0000000000000000"}`;
+    }
+  }
+
+  syncModeSelect(select, card);
+  select.value = targetModeValue;
+  const resolved = resolveCardMode(card);
   const options = card.querySelector(".options");
   options.replaceChildren();
-  if (!voteModes[mode].options && Array.isArray(question.options)) {
-    question.options.slice(0, 6).forEach((option) => addOption(card, option));
+  if (!resolved.options && Array.isArray(question.options)) {
+    question.options.slice(0, MAX_POLL_OPTIONS).forEach((option) => addOption(card, option));
   }
   while (options.children.length < 2) addOption(card);
   updateQuestionMode(card);
-  const answer = options.children[question.correct_choice];
-  if (mode === "quiz" && answer) card.querySelector(".correct-choice").value = answer.dataset.choice;
+
+  if (resolved.baseKind === "quiz" && Number.isInteger(question.correct_choice)) {
+    if (resolved.options) {
+      card.querySelector(".correct-choice").value = `fixed:${question.correct_choice}`;
+    } else {
+      const answer = options.children[question.correct_choice];
+      if (answer) card.querySelector(".correct-choice").value = answer.dataset.choice;
+    }
+  }
 }
 
 let questionSerial = 0;
@@ -1022,6 +1260,10 @@ $("use-append-draft").onclick = () => {
 
 /* ==================== 后端交互 ==================== */
 async function action(name, body, onError = notice) {
+  if (guestMode) {
+    promptGuestReadonly();
+    return false;
+  }
   if (!state || busy) return false;
   busy = true;
   updateButtons();
@@ -1038,6 +1280,7 @@ async function action(name, body, onError = notice) {
       throw Error("未收到主持服务的确认，请保留当前内容后重试。");
     });
     if (!response.ok) throw Error(result.error || "操作未完成，请刷新后重试");
+    lastActionResult = result;
     if ((name === "create" || name === "create_batch") && Number.isInteger(result.pushed_to)) {
       notice(
         result.pushed_to
@@ -1047,7 +1290,12 @@ async function action(name, body, onError = notice) {
       );
     } else if (name === "append_question") {
       notice(`新题已追加，已同步至 ${result.pushed_to} 台在线参与投票器。`, true);
-    } else if (name !== "alias" && name !== "roster_config") {
+    } else if (
+      name !== "alias" &&
+      name !== "roster_config" &&
+      name !== "custom_mode_save" &&
+      name !== "custom_mode_delete"
+    ) {
       notice();
     }
     await refresh();
@@ -1070,7 +1318,7 @@ function activeLivePoll() {
 function updateButtons() {
   const p = state?.poll;
   if (stageView) {
-    const readonly = !!state?.readonly_stage;
+    const readonly = !!state?.readonly_stage || guestMode;
     $("stage-close").hidden = readonly;
     $("stage-publish").hidden = readonly;
     $("stage-close").disabled = readonly || busy || p?.phase !== "open";
@@ -1079,29 +1327,47 @@ function updateButtons() {
     return;
   }
   updateEditor();
+  const ro = guestMode;
   $("rotate-code-btn").hidden = !state?.supports_rotate_join_code;
-  $("rotate-code-btn").disabled = busy || !state?.supports_rotate_join_code;
-  if (!state?.supports_rotate_join_code) $("join-code-form").hidden = true;
-  $("join-code-save").disabled = busy;
-  $("join-code-random").disabled = busy;
+  $("rotate-code-btn").disabled = ro || busy || !state?.supports_rotate_join_code;
+  if (!state?.supports_rotate_join_code || ro) $("join-code-form").hidden = true;
+  $("join-code-save").disabled = ro || busy;
+  $("join-code-random").disabled = ro || busy;
   const logoutBtn = $("btn-logout");
-  if (logoutBtn) logoutBtn.hidden = authRequired || (state ? !state.cloud_mode : false);
-  $("history-delete-submit").disabled = busy || !state?.supports_history_delete;
+  if (logoutBtn) logoutBtn.hidden = ro || authRequired || (state ? !state.cloud_mode : false);
+  const guestLoginBtn = $("btn-guest-login");
+  if (guestLoginBtn) guestLoginBtn.hidden = !ro;
+  const guestBanner = $("guest-banner");
+  if (guestBanner) guestBanner.hidden = !ro;
+  $("history-delete-submit").disabled = ro || busy || !state?.supports_history_delete;
   $("history-delete-cancel").disabled = busy;
   document.querySelectorAll(".history-delete-button").forEach((button) => {
     button.hidden = !state?.supports_history_delete;
-    button.disabled = busy;
+    button.disabled = ro || busy;
   });
   $("library-open").hidden = !state?.supports_question_library;
   $("library-open").disabled = busy;
-  $("library-save").disabled = busy || !state?.supports_question_library;
+  $("library-new").disabled = ro || busy;
+  $("library-save").disabled = ro || busy || !state?.supports_question_library;
+  const cmOpenBtn = $("custom-modes-open");
+  if (cmOpenBtn) {
+    cmOpenBtn.hidden = !state?.supports_custom_modes;
+    cmOpenBtn.disabled = busy;
+  }
+  const cmNewBtn = $("cm-new");
+  if (cmNewBtn) cmNewBtn.disabled = ro || busy;
+  document.querySelectorAll(".cm-preset-btn").forEach((btn) => {
+    btn.disabled = ro || busy;
+  });
+  const cmSaveBtn = $("cm-save");
+  if (cmSaveBtn) cmSaveBtn.disabled = ro || busy || !state?.supports_custom_modes;
   document.querySelectorAll(".save-library-draft").forEach((button) => {
     button.hidden = !state?.supports_question_library;
-    button.disabled = busy;
+    button.disabled = ro || busy;
   });
   $("open-join-btn").hidden = !state?.supports_open_join;
-  $("open-join-btn").disabled = busy || !state?.supports_open_join;
-  $("device-limit").disabled = !state?.device_limit_max || busy;
+  $("open-join-btn").disabled = ro || busy || !state?.supports_open_join;
+  $("device-limit").disabled = ro || !state?.device_limit_max || busy;
   $("save-device-limit").disabled = $("device-limit").disabled;
   document.querySelectorAll(".question-mode").forEach((control) => {
     control.hidden = !state?.supports_modes;
@@ -1112,19 +1378,20 @@ function updateButtons() {
     state?.max_batch_polls && size >= state.max_batch_polls
       ? `已达 ${state.max_batch_polls} 题上限`
       : "＋ 添加题目";
-  $("start").textContent = size > 1 ? `一次发起 ${size} 题` : "发起投票";
+  $("start").textContent = ro ? "登录后可发起投票" : size > 1 ? `一次发起 ${size} 题` : "发起投票";
   $("batch-deadline-note").hidden = size <= 1;
   $("batch-deadline-note").textContent = `所选截止时间适用于这 ${size} 道题。`;
   const rosterCheck = evaluateNextRoster();
-  $("start").disabled = busy || !state || (p && p.phase !== "published") || !rosterCheck.canStart;
-  $("close").disabled = busy || !p || p.phase !== "open";
-  $("publish").disabled = busy || !p || p.phase === "published";
-  $("save-deadline").disabled = busy || p?.phase !== "open";
-  $("show-result").disabled = busy || !state?.batch || p?.phase !== "published";
+  $("start").disabled = ro || busy || !state || (p && p.phase !== "published") || !rosterCheck.canStart;
+  $("close").disabled = ro || busy || !p || p.phase !== "open";
+  $("publish").disabled = ro || busy || !p || p.phase === "published";
+  $("save-deadline").disabled = ro || busy || p?.phase !== "open";
+  $("show-result").disabled = ro || busy || !state?.batch || p?.phase !== "published";
   newDeadline.mode.disabled = !state || !state.server_now_ms;
   $("deadline-upgrade").hidden = !state || !!state.server_now_ms;
-  $("form-note").textContent =
-    p && p.phase !== "published"
+  $("form-note").textContent = ro
+    ? "访客浏览模式仅展示界面效果，登录后即可发起真实投票。"
+    : p && p.phase !== "published"
       ? "发起下一场前，请先公布本场结果。"
       : rosterCheck.canStart
         ? "发题前可在下方「参与设备」调整参与范围，发起后本轮名单即锁定。"
@@ -1256,10 +1523,11 @@ function renderRosterControls() {
   }
 
   const displayMode = locked && activeRoster ? activeRoster.mode : cfg.mode;
+  const ctrlDisabled = guestMode || busy || locked;
   document.querySelectorAll(".roster-seg-btn").forEach((btn) => {
     const active = btn.dataset.rosterMode === displayMode;
     btn.setAttribute("aria-pressed", String(active));
-    btn.disabled = busy || locked;
+    btn.disabled = ctrlDisabled;
   });
 
   const actionsRow = $("roster-actions-row");
@@ -1273,27 +1541,27 @@ function renderRosterControls() {
     $("roster-quick-primary").textContent = "全选";
     $("roster-quick-online").textContent = "仅选在线";
     $("roster-quick-clear").textContent = "清空";
-    $("roster-quick-primary").disabled = busy || locked || !hasDevices;
-    $("roster-quick-online").disabled = busy || locked || !hasOnline;
-    $("roster-quick-clear").disabled = busy || locked || !(cfg.device_ids || []).length;
+    $("roster-quick-primary").disabled = ctrlDisabled || !hasDevices;
+    $("roster-quick-online").disabled = ctrlDisabled || !hasOnline;
+    $("roster-quick-clear").disabled = ctrlDisabled || !(cfg.device_ids || []).length;
   } else if (displayMode === "exclude") {
     $("roster-quick-primary").textContent = "排除离线";
     $("roster-quick-online").textContent = "全部恢复";
     $("roster-quick-clear").textContent = "全选排除";
     const hasOffline = (state.devices || []).some((d) => !d.online);
-    $("roster-quick-primary").disabled = busy || locked || !hasOffline;
-    $("roster-quick-online").disabled = busy || locked || !(cfg.device_ids || []).length;
-    $("roster-quick-clear").disabled = busy || locked || !hasDevices;
+    $("roster-quick-primary").disabled = ctrlDisabled || !hasOffline;
+    $("roster-quick-online").disabled = ctrlDisabled || !(cfg.device_ids || []).length;
+    $("roster-quick-clear").disabled = ctrlDisabled || !hasDevices;
   }
 
   const allowLateInput = $("roster-allow-late");
   allowLateInput.checked = locked && activeRoster ? activeRoster.allow_late_join : cfg.allow_late_join;
-  allowLateInput.disabled = busy || locked || displayMode !== "exclude";
+  allowLateInput.disabled = ctrlDisabled || displayMode !== "exclude";
 
   const excludedResInput = $("roster-excluded-results");
   excludedResInput.checked =
     locked && activeRoster ? activeRoster.excluded_see_results : cfg.excluded_see_results;
-  excludedResInput.disabled = busy || locked;
+  excludedResInput.disabled = ctrlDisabled;
 
   const hint = $("roster-mode-hint");
   if (locked) {
@@ -1459,11 +1727,16 @@ function renderDevices(batch) {
       const editBtn = document.createElement("button");
       editBtn.type = "button";
       editBtn.className = "device-edit-btn";
-      editBtn.title = "设置设备备注名";
+      editBtn.title = guestMode ? "登录后可设置设备备注名" : "设置设备备注名";
+      editBtn.disabled = guestMode;
       editBtn.setAttribute("aria-label", `备注设备 ${d.id.toUpperCase()}`);
       editBtn.innerHTML =
         '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M11.2 2.8a1.5 1.5 0 0 1 2.1 2.1L6 12.2 3 13l.8-3 7.4-7.2Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/></svg>';
       editBtn.onclick = () => {
+        if (guestMode) {
+          promptGuestReadonly();
+          return;
+        }
         editingAliasDevice = editingAliasDevice === d.id ? null : d.id;
         renderDevices(batch);
         const field = box.parentElement?.querySelector(".alias-form input");
@@ -1516,14 +1789,14 @@ function renderDevices(batch) {
         roleBtn.className = "device-role-btn";
         const label = d.alias || d.id.toUpperCase();
 
-        if (locked) {
+        if (locked || guestMode) {
           roleBtn.disabled = true;
           if (d.eligible) {
             roleBtn.classList.add("included");
-            roleBtn.textContent = "本轮参与";
+            roleBtn.textContent = guestMode ? "参与（示例）" : "本轮参与";
           } else {
-            roleBtn.classList.add("excluded");
-            roleBtn.textContent = "本轮旁观";
+            roleBtn.classList.add(cfg.mode === "exclude" && listed.has(d.id) ? "explicit-excluded" : "excluded");
+            roleBtn.textContent = guestMode ? "已排除（示例）" : "本轮旁观";
           }
         } else if (cfg.mode === "selected") {
           const picked = listed.has(d.id);
@@ -1592,8 +1865,12 @@ function renderDevices(batch) {
           kick.type = "button";
           kick.className = "text-button danger-link";
           kick.textContent = "踢出设备";
-          kick.disabled = busy;
+          kick.disabled = guestMode || busy;
           kick.onclick = async () => {
+            if (guestMode) {
+              promptGuestReadonly();
+              return;
+            }
             const label = d.alias || d.id.toUpperCase();
             if (!window.confirm(`确定将「${label}」移出当前会场？移出后设备将立即断开，需更换入场码才能重新加入。`)) {
               return;
@@ -1609,7 +1886,7 @@ function renderDevices(batch) {
         remove.type = "button";
         remove.className = "text-button";
         remove.textContent = "移除登记";
-        remove.disabled = busy;
+        remove.disabled = guestMode || busy;
         remove.onclick = () => action("forget", { device_id: d.id });
         foot.append(remove);
       }
@@ -1638,7 +1915,9 @@ function renderOpenJoin() {
   const btn = $("open-join-btn");
   if (!state?.supports_open_join) {
     btn.hidden = true;
-    if (state?.cloud_mode) {
+    if (guestMode) {
+      $("session-sub").textContent = "示例会场 · 仅浏览界面效果，登录后将分配你的专属 4 位入场码";
+    } else if (state?.cloud_mode) {
       $("session-sub").textContent = state.user_email
         ? `独立会场（${state.user_email}）· 投票器填入云端地址与 4 位入场码即可加入`
         : "云端会场 · 投票器填入下方接入地址与 4 位入场码即可加入";
@@ -1686,19 +1965,29 @@ function render() {
     historyCount = state.history_count;
     loadHistory();
   }
-  const stageBase = state.cloud_mode && state.stage_share_path ? state.stage_share_path : "/?view=stage";
+  const stageBase = guestMode
+    ? "/?view=stage&guest=1"
+    : state.cloud_mode && state.stage_share_path
+      ? state.stage_share_path
+      : "/?view=stage";
   $("btn-stage").href =
     batch && p
       ? `${stageBase}${stageBase.includes("?") ? "&" : "?"}question=${encodeURIComponent(p.id)}`
       : stageBase;
 
   if (state.cloud_mode) {
-    $("runtime-badge").textContent = "云端运行";
+    $("runtime-badge").textContent = guestMode ? "访客预览" : "云端运行";
     $("footer-brand").textContent = "共选云投 · 随时随地多人互动投票器";
-    $("footer-hint").textContent = "由 Cloudflare 边缘云托管 · 无需电脑客户端 · 按 F 进入大屏模式";
+    $("footer-hint").textContent = guestMode
+      ? "当前为访客浏览模式 · 登录后开启你的专属独立投票会场"
+      : "由 Cloudflare 边缘云托管 · 无需电脑客户端 · 按 F 进入大屏模式";
     const accountEl = $("user-account-pill");
     if (accountEl) {
-      if (state.user_email) {
+      if (guestMode) {
+        accountEl.textContent = "访客浏览中";
+        accountEl.title = "当前为访客只读浏览模式";
+        accountEl.hidden = false;
+      } else if (state.user_email) {
         accountEl.textContent = state.user_email;
         accountEl.title = `当前账号：${state.user_email}`;
         accountEl.hidden = false;
@@ -1855,11 +2144,13 @@ function render() {
 
   let discoveryText = "自动发现未开启，请使用下方手动地址";
   if (state.cloud_mode) {
-    discoveryText = "云端主持台在线 · 任意 Wi-Fi / 热点均可接入";
+    discoveryText = guestMode
+      ? "访客浏览预览 · 登录后获取真实云端接入地址与会场"
+      : "云端主持台在线 · 任意 Wi-Fi / 热点均可接入";
     $("network-guide").textContent = "手机扫投票器二维码配网，填入下方云端地址和 4 位入场码。";
     $("manual-net-summary").textContent = "投票器云端接入地址（WSS）";
     $("copy-address").textContent = "复制接入地址";
-    $("copy-stage-link").hidden = !state.stage_share_path;
+    $("copy-stage-link").hidden = guestMode || !state.stage_share_path;
     if (!cloudAutoOpened) {
       $("manual-net-box").open = true;
       cloudAutoOpened = true;
@@ -1879,6 +2170,15 @@ function render() {
   $("server-address").textContent =
     state.addresses.join("  或  ") ||
     `请查看电脑 Wi-Fi 的 IPv4 地址，填写 ws://电脑IP:${state.port}/ws`;
+
+  const cmKey = JSON.stringify([Boolean(state.supports_custom_modes), state.custom_modes || []]);
+  if (renderedCustomModesKey !== cmKey) {
+    renderedCustomModesKey = cmKey;
+    syncAllModeSelects();
+    if (customModesDialog?.open && !$("cm-browser").hidden) {
+      renderCustomModesList();
+    }
+  }
 
   if (!editingAliasDevice || !state.devices.some((d) => d.id === editingAliasDevice)) {
     editingAliasDevice = null;
@@ -2025,6 +2325,15 @@ function setCloudLoginVisible(visible, errorMessage = "") {
   setCloudLoginError(errorMessage);
   if (!visible) return;
 
+  const guestEntryBtn = $("cloud-guest-browse-btn");
+  if (guestEntryBtn) {
+    guestEntryBtn.textContent = guestMode ? "返回继续访客浏览" : "暂不登录，访客浏览界面";
+  }
+  const guestEntryWrap = $("cloud-guest-entry");
+  if (guestEntryWrap) {
+    guestEntryWrap.hidden = stageView && Boolean(stageToken);
+  }
+
   ensureAuthCapabilities().then(() => {
     if (!authRequired) return;
     renderCloudLoginMode();
@@ -2142,6 +2451,7 @@ $("cloud-email-form").onsubmit = async (event) => {
     }
     resetEmailOtpFlow();
     $("cloud-login-email").value = "";
+    exitGuestMode();
     resetRoomViewCache();
     setCloudLoginVisible(false);
     await refresh();
@@ -2171,6 +2481,7 @@ $("cloud-password-form").onsubmit = async (event) => {
       return;
     }
     $("cloud-login-password").value = "";
+    exitGuestMode();
     resetRoomViewCache();
     setCloudLoginVisible(false);
     await refresh();
@@ -2186,6 +2497,7 @@ function resetRoomViewCache() {
   historyCount = undefined;
   historyBefore = null;
   renderedDevices = null;
+  renderedCustomModesKey = null;
   editingPoll = null;
   editingAliasDevice = null;
   editorRound = null;
@@ -2289,8 +2601,249 @@ document.querySelectorAll(".mobile-nav-btn").forEach((btn) => {
   };
 });
 
+/* ==================== 访客只读浏览模式（纯本地演示数据） ==================== */
+function promptGuestReadonly() {
+  showToast("访客浏览仅支持查看界面，请登录后使用完整功能");
+}
+
+function createGuestDemoState() {
+  const now = Date.now();
+  const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
+  const wsUrl = `${wsProto}//${location.host}/ws`;
+  const customModes = [
+    {
+      id: "demo000000000001",
+      name: "四档满意度",
+      guide: "按 10 / 7 / 4 / 0 分加权汇总平均满意度",
+      base_kind: "rating",
+      fixed_options: ["非常满意", "满意", "一般", "不满意"],
+      weights: [10, 7, 4, 0],
+      unit: "分",
+      updated_at_ms: now - 3600000,
+    },
+    {
+      id: "demo000000000002",
+      name: "2/3 多数表决",
+      guide: "有效表决票中「同意」达到 66.7% 即通过，弃权不计入分母",
+      base_kind: "approval",
+      fixed_options: ["同意", "反对", "弃权"],
+      yes_index: 0,
+      abstain_index: 2,
+      pass_op: "gte",
+      pass_pct: 66.7,
+      updated_at_ms: now - 7200000,
+    },
+    {
+      id: "demo000000000003",
+      name: "是非判断",
+      guide: "预设「正确 / 错误」两项，出题时直接指定正确答案",
+      base_kind: "quiz",
+      fixed_options: ["正确", "错误"],
+      updated_at_ms: now - 10800000,
+    },
+  ];
+  const polls = [
+    {
+      id: "demo111122223333",
+      title: "周末团建，大家最想去哪？",
+      options: ["海边露营烧烤", "山谷徒步轻越野", "城市剧本杀与桌游", "温泉民宿放松"],
+      phase: "published",
+      my_choice: -1,
+      counts: [4, 2, 1, 1],
+      total: 8,
+      mode: "single",
+      correct_choice: null,
+      mode_summary: {},
+    },
+    {
+      id: "demo444455556666",
+      title: "本次产品演示整体满意度",
+      options: ["非常满意", "满意", "一般", "不满意"],
+      phase: "published",
+      my_choice: -1,
+      counts: [5, 2, 1, 0],
+      total: 8,
+      mode: "rating",
+      mode_meta: {
+        id: "demo000000000001",
+        name: "四档满意度",
+        base_kind: "rating",
+        weights: [10, 7, 4, 0],
+        unit: "分",
+      },
+      correct_choice: null,
+      mode_summary: {
+        average: 8.5,
+        total_score: 68,
+        unit: "分",
+      },
+    },
+  ];
+  return {
+    v: 1,
+    type: "state",
+    server_now_ms: now,
+    poll: polls[0],
+    batch: {
+      id: polls[0].id,
+      polls,
+      shown_result: polls[0].id,
+    },
+    latest_report: polls[0].id,
+    join_code: "2026",
+    max_devices: 10,
+    device_limit_max: 200,
+    addresses: [wsUrl],
+    port: 443,
+    host_id: "demo00002026cafe",
+    discovery_available: false,
+    max_batch_polls: 50,
+    supports_append: true,
+    supports_modes: true,
+    supports_question_library: true,
+    supports_history_delete: true,
+    supports_open_join: false,
+    supports_rotate_join_code: true,
+    supports_roster: true,
+    supports_custom_modes: true,
+    open_join_remaining_ms: 0,
+    open_join_until_ms: null,
+    history_count: 1,
+    devices: [
+      { id: "a1b2c3d4e501", online: true, answered: 2, voted: true, alias: "1号评委", eligible: true, active_eligible: true },
+      { id: "a1b2c3d4e502", online: true, answered: 2, voted: true, alias: "2号评委", eligible: true, active_eligible: true },
+      { id: "a1b2c3d4e503", online: true, answered: 2, voted: true, alias: "3号评委", eligible: true, active_eligible: true },
+      { id: "a1b2c3d4e504", online: true, answered: 0, voted: false, alias: "备用测试机", eligible: false, active_eligible: false },
+    ],
+    roster: {
+      mode: "exclude",
+      device_ids: ["a1b2c3d4e504"],
+      allow_late_join: true,
+      excluded_see_results: true,
+    },
+    active_roster: {
+      mode: "exclude",
+      locked: false,
+      device_ids: ["a1b2c3d4e504"],
+      allow_late_join: true,
+      excluded_see_results: true,
+      eligible_total: 3,
+      eligible_online: 3,
+      excluded_count: 1,
+      summary: "排除 1 台（其余参与）",
+    },
+    custom_modes: customModes,
+    cloud_mode: true,
+    readonly_stage: stageView,
+    ws_url: wsUrl,
+    user_email: null,
+  };
+}
+
+function getGuestHistoryList() {
+  const now = Date.now();
+  return [
+    {
+      cursor: 1,
+      id: "demo111122223333",
+      title: "周末团建，大家最想去哪？",
+      started_at_ms: now - 600000,
+      ended_at_ms: now - 120000,
+      question_count: 2,
+      participants: 8,
+      total_votes: 16,
+      roster_summary: "排除 1 台（其余参与）",
+    },
+  ];
+}
+
+function getGuestReportDetail(batchId) {
+  if (batchId !== "demo111122223333") return null;
+  const demo = createGuestDemoState();
+  const [summary] = getGuestHistoryList();
+  return {
+    ...summary,
+    questions: demo.batch.polls.map((q) => ({
+      id: q.id,
+      title: q.title,
+      options: q.options,
+      counts: q.counts,
+      total: q.total,
+      mode: q.mode,
+      mode_meta: q.mode_meta || null,
+      correct_choice: q.correct_choice,
+      mode_summary: q.mode_summary,
+    })),
+  };
+}
+
+function getGuestLibraryQuestions() {
+  return [
+    {
+      id: "demolib000000001",
+      title: "年度项目方案是否通过？",
+      options: ["同意", "反对", "弃权"],
+      mode: "approval",
+      mode_meta: {
+        id: "demo000000000002",
+        name: "2/3 多数表决",
+        base_kind: "approval",
+        yes_index: 0,
+        abstain_index: 2,
+        pass_op: "gte",
+        pass_pct: 66.7,
+      },
+      correct_choice: null,
+      revision: 1,
+    },
+    {
+      id: "demolib000000002",
+      title: "本次分享会的整体评分",
+      options: ["1 分", "2 分", "3 分", "4 分", "5 分"],
+      mode: "rating",
+      correct_choice: null,
+      revision: 1,
+    },
+  ];
+}
+
+function enterGuestMode() {
+  guestMode = true;
+  resetRoomViewCache();
+  setCloudLoginVisible(false);
+  state = createGuestDemoState();
+  stateAt = performance.now();
+  $("dot").classList.remove("on");
+  $("dot").classList.add("guest");
+  $("connection").textContent = "访客浏览模式";
+  render();
+  if (!stageView) showToast("已进入访客只读浏览模式");
+}
+
+function exitGuestMode() {
+  if (!guestMode) return;
+  guestMode = false;
+  $("dot").classList.remove("guest");
+  const guestBanner = $("guest-banner");
+  if (guestBanner) guestBanner.hidden = true;
+  const guestLoginBtn = $("btn-guest-login");
+  if (guestLoginBtn) guestLoginBtn.hidden = true;
+}
+
+$("cloud-guest-browse-btn").onclick = () => {
+  if (guestMode) {
+    setCloudLoginVisible(false);
+    return;
+  }
+  enterGuestMode();
+};
+
+$("btn-guest-login").onclick = () => setCloudLoginVisible(true);
+$("guest-banner-login").onclick = () => setCloudLoginVisible(true);
+
 /* ==================== 轮询与事件绑定 ==================== */
 async function refresh() {
+  if (guestMode) return;
   const sequence = ++refreshSequence;
   try {
     const stateUrl =
@@ -2391,16 +2944,22 @@ $("stage-toggle-mask").onclick = () => {
 };
 
 function readDraft(card, label) {
-  const mode = card.querySelector(".mode-select").value;
-  if (mode !== "single" && !state?.supports_modes) {
+  const resolved = resolveCardMode(card);
+  if (resolved.value !== "single" && !state?.supports_modes) {
     throw Error("请连接支持投票模式切换的主持服务。");
   }
-  const custom = [...card.querySelectorAll(".options .option")];
+  const customRows = [...card.querySelectorAll(".options .option")];
   const q = {
     title: card.querySelector("textarea").value.trim(),
-    options: voteModes[mode].options || custom.map((row) => row.querySelector("input").value.trim()),
+    options: resolved.options
+      ? [...resolved.options]
+      : customRows.map((row) => row.querySelector("input").value.trim()),
   };
-  if (state?.supports_modes) q.mode = mode;
+  if (state?.supports_modes) {
+    q.mode = resolved.baseKind;
+    if (resolved.customId) q.custom_mode_id = resolved.customId;
+    else if (resolved.modeMeta) q.mode_meta = resolved.modeMeta;
+  }
   if (!q.title || q.options.some((option) => !option)) throw Error(`请补全${label}的题目和选项。`);
   if (new Set(q.options).size !== q.options.length) throw Error(`${label}有重复选项。`);
   if (coverage.length) {
@@ -2409,9 +2968,14 @@ function readDraft(card, label) {
       throw Error(`${label}的投票器字库暂不支持：${missing.slice(0, 12).join("")}。`);
     }
   }
-  if (mode === "quiz") {
+  if (resolved.baseKind === "quiz") {
     const answer = card.querySelector(".correct-choice").value;
-    q.correct_choice = custom.findIndex((row) => row.dataset.choice === answer);
+    if (resolved.options) {
+      const idx = answer.startsWith("fixed:") ? Number.parseInt(answer.slice(6), 10) : -1;
+      q.correct_choice = Number.isInteger(idx) && idx >= 0 && idx < q.options.length ? idx : -1;
+    } else {
+      q.correct_choice = customRows.findIndex((row) => row.dataset.choice === answer);
+    }
     if (q.correct_choice < 0) throw Error(`请选择${label}的正确答案。`);
   }
   return q;
@@ -2421,6 +2985,453 @@ function newQuestionId() {
   const bytes = crypto.getRandomValues(new Uint8Array(8));
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
+
+/* ==================== 自定义投票模式管理弹窗 ==================== */
+const customModesDialog = $("custom-modes-dialog");
+let editingCustomModeId = null;
+let pendingModeSelectCard = null;
+
+const CUSTOM_MODE_PRESETS = {
+  two_thirds: {
+    name: "2/3 多数表决",
+    base_kind: "approval",
+    guide: "有效表决票中「同意」达到 66.7% 即通过，弃权不计入分母",
+    fixed_options: ["同意", "反对", "弃权"],
+    yes_index: 0,
+    abstain_index: 2,
+    pass_op: "gte",
+    pass_pct: 66.7,
+  },
+  satisfaction4: {
+    name: "四档满意度",
+    base_kind: "rating",
+    guide: "按 10 / 7 / 4 / 0 分加权汇总平均满意度",
+    fixed_options: ["非常满意", "满意", "一般", "不满意"],
+    weights: [10, 7, 4, 0],
+    unit: "分",
+  },
+  score10: {
+    name: "十分制打分",
+    base_kind: "rating",
+    guide: "适合评委快速打分，自动汇总平均分与总分",
+    fixed_options: ["10 分", "8 分", "6 分", "4 分", "2 分"],
+    weights: [10, 8, 6, 4, 2],
+    unit: "分",
+  },
+  true_false: {
+    name: "是非判断",
+    base_kind: "quiz",
+    guide: "预设「正确 / 错误」两项，出题时直接指定正确答案",
+    fixed_options: ["正确", "错误"],
+  },
+};
+
+function cmStatus(message = "") {
+  $("cm-status").textContent = message;
+  $("cm-status").hidden = !message;
+}
+
+function checkCmFont() {
+  const warn = $("cm-font-warn");
+  if ($("cm-fixed-section").hidden) {
+    warn.hidden = true;
+    return;
+  }
+  const texts = [...$("cm-options").querySelectorAll(".cm-option-text")].map((el) => el.value);
+  const bad = findUnsupportedChars(texts);
+  if (!bad.length) {
+    warn.hidden = true;
+    return;
+  }
+  warn.hidden = false;
+  warn.querySelector(".font-warn-chars").replaceChildren(
+    ...bad.slice(0, 12).map((ch) => {
+      const chip = document.createElement("span");
+      chip.className = "bad-char";
+      chip.textContent = ch === " " ? "空格" : ch;
+      return chip;
+    }),
+  );
+}
+
+function syncCmApprovalSelects() {
+  const rows = [...$("cm-options").children];
+  const yesSel = $("cm-yes-index");
+  const absSel = $("cm-abstain-index");
+  const prevYes = yesSel.value;
+  const prevAbs = absSel.value;
+
+  yesSel.replaceChildren();
+  absSel.replaceChildren(new Option("无弃权项（全部计入分母）", ""));
+
+  rows.forEach((row, i) => {
+    const txt = row.querySelector(".cm-option-text").value.trim() || `选项 ${String.fromCharCode(65 + i)}`;
+    const label = `${String.fromCharCode(65 + i)} · ${txt}`;
+    yesSel.add(new Option(label, String(i)));
+    if (rows.length >= 3) {
+      absSel.add(new Option(label, String(i)));
+    }
+  });
+
+  yesSel.value = [...yesSel.options].some((o) => o.value === prevYes) ? prevYes : "0";
+  if (rows.length < 3) {
+    absSel.value = "";
+    absSel.disabled = true;
+  } else {
+    absSel.disabled = false;
+    [...absSel.options].forEach((opt) => {
+      opt.disabled = opt.value !== "" && opt.value === yesSel.value;
+    });
+    const absValid =
+      prevAbs !== "" && prevAbs !== yesSel.value && [...absSel.options].some((o) => o.value === prevAbs);
+    absSel.value = absValid ? prevAbs : "";
+  }
+}
+
+function relabelCmOptions() {
+  const rows = [...$("cm-options").children];
+  const isRating = $("cm-base-kind").value === "rating";
+  const unit = $("cm-unit").value.trim();
+  rows.forEach((row, i) => {
+    const letter = String.fromCharCode(65 + i);
+    row.querySelector(".option-letter").textContent = letter;
+    const textInput = row.querySelector(".cm-option-text");
+    textInput.placeholder = `预设选项 ${letter}`;
+    const weightWrap = row.querySelector(".cm-weight-wrap");
+    weightWrap.hidden = !isRating;
+    row.querySelector(".cm-weight-input").disabled = !isRating;
+    row.querySelector(".cm-weight-unit").textContent = unit;
+    row.querySelector(".remove").disabled = rows.length <= 2;
+  });
+  $("cm-add-option").disabled = rows.length >= MAX_POLL_OPTIONS;
+  syncCmApprovalSelects();
+  checkCmFont();
+}
+
+function addCmOptionRow(text = "", weight = "") {
+  const box = $("cm-options");
+  if (box.children.length >= MAX_POLL_OPTIONS) return;
+  const row = document.createElement("div");
+  row.className = "cm-option-row";
+
+  const letter = document.createElement("span");
+  letter.className = "option-letter";
+
+  const textInput = document.createElement("input");
+  textInput.type = "text";
+  textInput.className = "cm-option-text";
+  textInput.maxLength = 24;
+  textInput.value = text;
+  textInput.oninput = () => {
+    syncCmApprovalSelects();
+    checkCmFont();
+  };
+
+  const weightWrap = document.createElement("span");
+  weightWrap.className = "cm-weight-wrap";
+  const weightInput = document.createElement("input");
+  weightInput.type = "number";
+  weightInput.className = "cm-weight-input";
+  weightInput.step = "0.5";
+  weightInput.min = "-1000";
+  weightInput.max = "1000";
+  weightInput.placeholder = "分值";
+  weightInput.value = weight === "" || weight === undefined ? String(box.children.length + 1) : String(weight);
+  const weightUnit = document.createElement("span");
+  weightUnit.className = "cm-weight-unit";
+  weightWrap.append(weightInput, weightUnit);
+
+  const remove = document.createElement("button");
+  remove.type = "button";
+  remove.className = "remove";
+  remove.textContent = "×";
+  remove.onclick = () => {
+    if (box.children.length <= 2) return;
+    row.remove();
+    relabelCmOptions();
+  };
+
+  row.append(letter, textInput, weightWrap, remove);
+  box.append(row);
+  relabelCmOptions();
+}
+
+function updateCmFormLayout() {
+  const kind = $("cm-base-kind").value;
+  const requiresFixed = kind === "approval" || kind === "rating";
+  $("cm-use-fixed-wrap").hidden = requiresFixed;
+  if (requiresFixed) $("cm-use-fixed").checked = true;
+  const showFixed = requiresFixed || $("cm-use-fixed").checked;
+  $("cm-fixed-section").hidden = !showFixed;
+  $("cm-unit-wrap").hidden = kind !== "rating";
+  $("cm-approval-rules").hidden = kind !== "approval";
+  $("cm-options-hint").textContent =
+    kind === "rating"
+      ? `2～${MAX_POLL_OPTIONS} 项，为每个选项填入对应分值（支持小数或负分）`
+      : `2～${MAX_POLL_OPTIONS} 项，每项最多 24 字（须在投票器字库内）`;
+  if (showFixed) {
+    while ($("cm-options").children.length < 2) addCmOptionRow();
+  }
+  relabelCmOptions();
+}
+
+function renderCustomModesList() {
+  const list = $("cm-list");
+  const modes = getCustomModes();
+  if (!modes.length) {
+    list.replaceChildren();
+    cmStatus("还没有保存的自定义模式。点击「＋ 新建模式」或上方快速范本即可创建。");
+    return;
+  }
+  cmStatus(guestMode ? "访客浏览示例自定义模式（仅支持查看，登录后可新建、编辑与删除）。" : "");
+  list.replaceChildren(
+    ...modes.map((m) => {
+      const item = document.createElement("article");
+      item.className = "cm-item";
+
+      const main = document.createElement("div");
+      main.className = "cm-item-main";
+
+      const head = document.createElement("div");
+      head.className = "cm-item-head";
+      const h3 = document.createElement("h3");
+      h3.textContent = m.name;
+      const tag = document.createElement("span");
+      tag.className = "cm-item-tag";
+      tag.textContent = describeCustomModeRule(m);
+      head.append(h3, tag);
+
+      const meta = document.createElement("p");
+      meta.className = "cm-item-meta";
+      if (m.fixed_options) {
+        const optsText = m.fixed_options
+          .map((opt, idx) =>
+            m.base_kind === "rating" && Array.isArray(m.weights)
+              ? `${opt}(${m.weights[idx]}${m.unit ?? "分"})`
+              : opt,
+          )
+          .join(" / ");
+        meta.textContent = `选项：${optsText}${m.guide ? ` · ${m.guide}` : ""}`;
+      } else {
+        meta.textContent = m.guide || `出题时自由填写 2～${MAX_POLL_OPTIONS} 个选项`;
+      }
+      main.append(head, meta);
+
+      const actions = document.createElement("div");
+      actions.className = "cm-item-actions";
+
+      if (pendingModeSelectCard) {
+        const useBtn = document.createElement("button");
+        useBtn.type = "button";
+        useBtn.className = "primary";
+        useBtn.textContent = "选用";
+        useBtn.onclick = () => {
+          const card = pendingModeSelectCard;
+          pendingModeSelectCard = null;
+          customModesDialog.close();
+          if (card && card.isConnected) {
+            const sel = card.querySelector(".mode-select");
+            syncModeSelect(sel, card);
+            sel.value = `custom:${m.id}`;
+            updateQuestionMode(card);
+            showToast(`已切换为「${m.name}」`);
+          }
+        };
+        actions.append(useBtn);
+      }
+
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "secondary";
+      editBtn.textContent = "编辑";
+      editBtn.disabled = guestMode;
+      editBtn.onclick = () => {
+        if (guestMode) {
+          promptGuestReadonly();
+          return;
+        }
+        openCustomModeEditor(m);
+      };
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "mini-tool history-delete-button";
+      delBtn.textContent = "删除";
+      delBtn.disabled = guestMode;
+      delBtn.onclick = async () => {
+        if (guestMode) {
+          promptGuestReadonly();
+          return;
+        }
+        if (!window.confirm(`确定删除自定义模式「${m.name}」？已保存的历史记录与题库中的旧题不受影响。`)) {
+          return;
+        }
+        if (await action("custom_mode_delete", { id: m.id }, cmStatus)) {
+          showToast(`已删除模式「${m.name}」`);
+          renderCustomModesList();
+        }
+      };
+
+      actions.append(editBtn, delBtn);
+      item.append(main, actions);
+      return item;
+    }),
+  );
+}
+
+function showCustomModesBrowser() {
+  editingCustomModeId = null;
+  $("cm-dialog-title").textContent = "自定义投票模式";
+  $("cm-browser").hidden = false;
+  $("cm-form").hidden = true;
+  renderCustomModesList();
+}
+
+function openCustomModeEditor(initial = null) {
+  editingCustomModeId = initial?.id || null;
+  $("cm-dialog-title").textContent = editingCustomModeId ? "编辑自定义模式" : "新建自定义投票模式";
+  $("cm-browser").hidden = true;
+  $("cm-form").hidden = false;
+  cmStatus();
+
+  $("cm-name").value = initial?.name || "";
+  $("cm-base-kind").value = initial?.base_kind || "approval";
+  $("cm-guide").value = initial?.guide || "";
+  $("cm-unit").value = initial?.unit !== undefined ? initial.unit : "分";
+
+  const hasFixed = initial ? Array.isArray(initial.fixed_options) : true;
+  $("cm-use-fixed").checked = hasFixed;
+
+  $("cm-options").replaceChildren();
+  const seedOptions = Array.isArray(initial?.fixed_options)
+    ? initial.fixed_options
+    : initial
+      ? ["选项一", "选项二"]
+      : ["同意", "反对", "弃权"];
+  const seedWeights = Array.isArray(initial?.weights) ? initial.weights : [];
+  seedOptions.forEach((opt, i) => addCmOptionRow(opt, seedWeights[i] !== undefined ? seedWeights[i] : i + 1));
+
+  updateCmFormLayout();
+  if ($("cm-base-kind").value === "approval") {
+    $("cm-yes-index").value = String(initial?.yes_index ?? 0);
+    syncCmApprovalSelects();
+    $("cm-abstain-index").value = initial?.abstain_index != null ? String(initial.abstain_index) : "";
+    $("cm-pass-op").value = initial?.pass_op === "gte" ? "gte" : "gt";
+    $("cm-pass-pct").value = String(initial?.pass_pct ?? 50);
+  }
+  $("cm-name").focus();
+}
+
+function openCustomModesDialog(forCard = null) {
+  pendingModeSelectCard = forCard;
+  showCustomModesBrowser();
+  if (!customModesDialog.open) customModesDialog.showModal();
+  customModesDialog.scrollTop = 0;
+}
+
+$("custom-modes-open").onclick = () => openCustomModesDialog(null);
+$("cm-close").onclick = () => {
+  if (!busy) customModesDialog.close();
+};
+customModesDialog.addEventListener("cancel", (event) => {
+  if (busy) event.preventDefault();
+});
+customModesDialog.onclose = () => {
+  pendingModeSelectCard = null;
+};
+$("cm-new").onclick = () => openCustomModeEditor(null);
+$("cm-back").onclick = () => {
+  if (!busy) showCustomModesBrowser();
+};
+document.querySelectorAll(".cm-preset-btn").forEach((btn) => {
+  btn.onclick = () => {
+    const preset = CUSTOM_MODE_PRESETS[btn.dataset.preset];
+    if (preset) openCustomModeEditor(preset);
+  };
+});
+$("cm-base-kind").onchange = updateCmFormLayout;
+$("cm-use-fixed").onchange = updateCmFormLayout;
+$("cm-unit").oninput = relabelCmOptions;
+$("cm-yes-index").onchange = syncCmApprovalSelects;
+$("cm-add-option").onclick = () => {
+  addCmOptionRow("", $("cm-options").children.length + 1);
+  const inputs = $("cm-options").querySelectorAll(".cm-option-text");
+  inputs[inputs.length - 1]?.focus();
+};
+document.querySelectorAll(".cm-pct-chip").forEach((chip) => {
+  chip.onclick = () => {
+    $("cm-pass-op").value = chip.dataset.op;
+    $("cm-pass-pct").value = chip.dataset.pct;
+  };
+});
+
+$("cm-form").onsubmit = async (event) => {
+  event.preventDefault();
+  if (busy) return;
+  cmStatus();
+  const kind = $("cm-base-kind").value;
+  const requiresFixed = kind === "approval" || kind === "rating";
+  const useFixed = requiresFixed || $("cm-use-fixed").checked;
+  const payload = {
+    ...(editingCustomModeId ? { id: editingCustomModeId } : {}),
+    name: $("cm-name").value.trim(),
+    guide: $("cm-guide").value.trim(),
+    base_kind: kind,
+    fixed_options: null,
+  };
+  if (useFixed) {
+    const rows = [...$("cm-options").children];
+    const options = rows.map((r) => r.querySelector(".cm-option-text").value.trim());
+    if (options.some((o) => !o)) {
+      cmStatus("请填写完整的预设选项内容。");
+      return;
+    }
+    if (new Set(options).size !== options.length) {
+      cmStatus("预设选项不能重复。");
+      return;
+    }
+    if (coverage.length) {
+      const missing = findUnsupportedChars(options);
+      if (missing.length) {
+        cmStatus(`投票器字库暂不支持：${missing.slice(0, 12).join("")}。`);
+        return;
+      }
+    }
+    payload.fixed_options = options;
+    if (kind === "approval") {
+      payload.yes_index = Number.parseInt($("cm-yes-index").value, 10);
+      const absRaw = $("cm-abstain-index").value;
+      payload.abstain_index = absRaw === "" ? null : Number.parseInt(absRaw, 10);
+      payload.pass_op = $("cm-pass-op").value;
+      payload.pass_pct = Number($("cm-pass-pct").value);
+    } else if (kind === "rating") {
+      const weights = rows.map((r) => Number(r.querySelector(".cm-weight-input").value));
+      if (weights.some((w) => !Number.isFinite(w))) {
+        cmStatus("请为每个选项填写有效的数字分值。");
+        return;
+      }
+      payload.weights = weights;
+      payload.unit = $("cm-unit").value.trim();
+    }
+  }
+
+  const wasEdit = Boolean(editingCustomModeId);
+  if (await action("custom_mode_save", payload, cmStatus)) {
+    const savedId = lastActionResult?.mode_id || editingCustomModeId;
+    showToast(wasEdit ? `已更新模式「${payload.name}」` : `已保存模式「${payload.name}」`);
+    if (pendingModeSelectCard && pendingModeSelectCard.isConnected && savedId) {
+      const card = pendingModeSelectCard;
+      pendingModeSelectCard = null;
+      customModesDialog.close();
+      const sel = card.querySelector(".mode-select");
+      syncModeSelect(sel, card);
+      sel.value = `custom:${savedId}`;
+      updateQuestionMode(card);
+    } else {
+      showCustomModesBrowser();
+    }
+  }
+};
 
 const libraryDialog = $("question-library");
 let libraryEdit = null;
@@ -2482,12 +3493,26 @@ function libraryEntry(question) {
   edit.type = "button";
   edit.className = "secondary";
   edit.textContent = "编辑题目";
-  edit.onclick = () => openLibraryEditor(question);
+  edit.disabled = guestMode;
+  edit.onclick = () => {
+    if (guestMode) {
+      promptGuestReadonly();
+      return;
+    }
+    openLibraryEditor(question);
+  };
   const use = document.createElement("button");
   use.type = "button";
   use.className = "primary";
   use.textContent = "选用题目";
-  use.onclick = () => useLibraryQuestion(question);
+  use.disabled = guestMode;
+  use.onclick = () => {
+    if (guestMode) {
+      promptGuestReadonly();
+      return;
+    }
+    useLibraryQuestion(question);
+  };
   actions.append(edit, use);
   entry.append(detail, actions);
   return entry;
@@ -2503,6 +3528,12 @@ async function showLibrary(message = "") {
   $("library-browser").hidden = false;
   $("library-list").replaceChildren();
   libraryDialog.scrollTop = 0;
+  if (guestMode) {
+    const questions = getGuestLibraryQuestions();
+    $("library-list").replaceChildren(...questions.map(libraryEntry));
+    libraryStatus("访客浏览示例题库（仅支持查看，登录后可管理你的专属题库）。");
+    return;
+  }
   libraryStatus("正在读取题库…");
   try {
     const response = await fetch("/api/question_library", {cache: "no-store"});
@@ -2703,7 +3734,7 @@ $("stage-close").onclick = () => action("close", { poll_id: state?.poll?.id });
 $("stage-publish").onclick = () => action("publish", { poll_id: state?.poll?.id });
 
 document.addEventListener("keydown", (event) => {
-  if (libraryDialog.open || historyDeleteDialog.open || authRequired) return;
+  if (libraryDialog.open || customModesDialog.open || historyDeleteDialog.open || authRequired) return;
   const tag = document.activeElement?.tagName;
   const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
   if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
@@ -2755,7 +3786,11 @@ if (!stageView) {
 }
 
 async function poll() {
-  await refresh();
+  if (stageView && guestStageRequested && !guestMode) {
+    enterGuestMode();
+  } else {
+    await refresh();
+  }
   setTimeout(poll, 1000);
 }
 poll();

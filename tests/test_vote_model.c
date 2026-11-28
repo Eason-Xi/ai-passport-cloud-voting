@@ -8,9 +8,9 @@ int main(void)
 {
     vote_model_t model;
     vote_model_init(&model);
-    vote_snapshot_t poll = {.id = "0000000000000001", .title = "选择你的答案", .phase = VOTE_OPEN, .option_count = 6, .my_choice = -1};
+    vote_snapshot_t poll = {.id = "0000000000000001", .title = "选择你的答案", .phase = VOTE_OPEN, .option_count = 10, .my_choice = -1};
     vote_model_apply(&model, &poll);
-    assert(!vote_model_key(&model, VOTE_UP) && model.selected == 5);
+    assert(!vote_model_key(&model, VOTE_UP) && model.selected == 9);
     assert(!vote_model_key(&model, VOTE_DOWN) && model.selected == 0);
     assert(!vote_model_key(&model, VOTE_OK) && model.confirming);
     assert(!vote_model_key(&model, VOTE_UP) && !model.confirming && model.selected == 0);

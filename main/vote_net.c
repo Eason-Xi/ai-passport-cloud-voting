@@ -579,9 +579,9 @@ static bool poll_session(vote_view_t *view, int64_t now_ms, EventBits_t bits, co
         s_sync_at = now_ms + 5000;
         s_send_at = 0;
     }
-    packet_t packet;
+    static packet_t packet;
     if (xQueueReceive(s_rx_queue, &packet, 0) == pdTRUE && packet.generation == generation) {
-        vote_snapshot_t snapshot;
+        static vote_snapshot_t snapshot;
         int64_t remaining_ms;
         cJSON *json = vote_parse_json_object(packet.text, sizeof(packet.text) - 1);
         if (vote_snapshot_from_json(json, &snapshot, &remaining_ms)) {
@@ -864,9 +864,9 @@ static void switch_tick(vote_view_t *view, int64_t now_ms, EventBits_t bits)
         send_text(hello);
         s_hello = true;
     }
-    packet_t packet;
+    static packet_t packet;
     if (xQueueReceive(s_rx_queue, &packet, 0) == pdTRUE && packet.generation == generation) {
-        vote_snapshot_t snapshot;
+        static vote_snapshot_t snapshot;
         int64_t remaining_ms;
         cJSON *json = vote_parse_json_object(packet.text, sizeof(packet.text) - 1);
         if (vote_snapshot_from_json(json, &snapshot, &remaining_ms) && (bits & WS_READY)) {

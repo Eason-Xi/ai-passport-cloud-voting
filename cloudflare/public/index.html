@@ -60,6 +60,15 @@
           <span class="account-pill cloud-only" id="user-account-pill" hidden></span>
           <button
             type="button"
+            class="icon-btn cloud-only guest-login-btn"
+            id="btn-guest-login"
+            title="登录开启你的专属投票会场"
+            hidden
+          >
+            <span>立即登录</span>
+          </button>
+          <button
+            type="button"
             class="icon-btn cloud-only logout-btn"
             id="btn-logout"
             title="退出主持台登录"
@@ -81,6 +90,14 @@
 
     <main>
       <div id="notice" role="status" aria-live="polite" hidden></div>
+
+      <div id="guest-banner" class="guest-banner" role="region" aria-label="访客浏览提示" hidden>
+        <div class="guest-banner-text">
+          <span class="guest-badge">访客浏览</span>
+          <span>当前为只读演示界面，所有发起、编辑与提交操作已停用，登录后即可开启你的专属会场。</span>
+        </div>
+        <button type="button" class="primary guest-login-cta" id="guest-banner-login">立即登录</button>
+      </div>
 
       <section class="overview" aria-label="会场概览">
         <div class="session-card">
@@ -190,6 +207,7 @@
             </div>
             <div class="editor-heading-actions">
               <span class="pill">首票锁定</span>
+              <button type="button" id="custom-modes-open" class="secondary" hidden>自定义模式</button>
               <button type="button" id="library-open" class="secondary" hidden>题库</button>
             </div>
           </div>
@@ -529,6 +547,13 @@
             使用管理员密码登录（默认会场）
           </button>
         </div>
+
+        <div id="cloud-guest-entry" class="cloud-guest-entry">
+          <button type="button" class="secondary full-btn" id="cloud-guest-browse-btn">
+            暂不登录，访客浏览界面
+          </button>
+          <p class="cloud-guest-note">仅浏览完整界面与示例效果，不可发起或修改投票</p>
+        </div>
       </div>
     </div>
 
@@ -622,6 +647,127 @@
       </form>
     </dialog>
 
+    <dialog id="custom-modes-dialog" class="panel custom-modes-dialog" aria-labelledby="cm-dialog-title">
+      <div class="panel-heading">
+        <div>
+          <h2 id="cm-dialog-title">自定义投票模式</h2>
+          <p class="panel-sub" id="cm-dialog-sub">预设常用选项与表决/评分/测验规则，出题时一键复用，现有硬件无需刷机</p>
+        </div>
+        <button id="cm-close" type="button" class="text-button">关闭</button>
+      </div>
+      <p id="cm-status" class="help" role="status" hidden></p>
+
+      <div id="cm-browser">
+        <div class="cm-browser-top">
+          <button id="cm-new" type="button" class="primary">＋ 新建模式</button>
+          <div class="cm-presets">
+            <span class="cm-presets-label">快速范本：</span>
+            <button type="button" class="mini-tool cm-preset-btn" data-preset="two_thirds">2/3 多数表决</button>
+            <button type="button" class="mini-tool cm-preset-btn" data-preset="satisfaction4">四档满意度</button>
+            <button type="button" class="mini-tool cm-preset-btn" data-preset="score10">十分制打分</button>
+            <button type="button" class="mini-tool cm-preset-btn" data-preset="true_false">是非判断</button>
+          </div>
+        </div>
+        <div id="cm-list"></div>
+      </div>
+
+      <form id="cm-form" hidden>
+        <div class="cm-field-grid">
+          <label class="cm-field">
+            <span>模式名称 <small>1～20 字</small></span>
+            <input id="cm-name" type="text" maxlength="20" required placeholder="例如：2/3 多数表决、四档满意度" />
+          </label>
+          <label class="cm-field">
+            <span>统计与判定规则</span>
+            <select id="cm-base-kind">
+              <option value="single">普通计票（统计各选项票数与占比）</option>
+              <option value="approval">通过线表决（自定义赞成项、弃权项与通过线）</option>
+              <option value="rating">加权评分（自定义各选项分值，汇总均分与总分）</option>
+              <option value="quiz">标准答案测验（出题时指定正确答案）</option>
+            </select>
+          </label>
+        </div>
+
+        <label class="cm-field">
+          <span>模式说明 <small>可选，出题时显示提示</small></span>
+          <input id="cm-guide" type="text" maxlength="80" placeholder="例如：有效票赞成率达到 66.7% 即通过" />
+        </label>
+
+        <div id="cm-use-fixed-wrap" class="cm-toggle-row">
+          <label class="roster-check">
+            <input type="checkbox" id="cm-use-fixed" checked />
+            <span>预设固定选项（勾选后每次出题自动带入这些选项；取消则出题时自由填写）</span>
+          </label>
+        </div>
+
+        <div id="cm-fixed-section" class="cm-box">
+          <div class="cm-box-head">
+            <div>
+              <strong>预设选项</strong>
+              <small id="cm-options-hint">2～10 项，每项最多 24 字（须在投票器字库内）</small>
+            </div>
+            <div class="cm-box-head-right">
+              <label id="cm-unit-wrap" class="cm-unit-inline" hidden>
+                <span>单位</span>
+                <input id="cm-unit" type="text" maxlength="6" value="分" placeholder="分" />
+              </label>
+              <button type="button" class="text-button" id="cm-add-option">＋ 添加选项</button>
+            </div>
+          </div>
+          <div id="cm-options"></div>
+          <div id="cm-font-warn" class="card-font-warn" hidden>
+            <strong>投票器字库暂不支持：</strong>
+            <span class="font-warn-chars"></span>
+          </div>
+        </div>
+
+        <div id="cm-approval-rules" class="cm-box" hidden>
+          <div class="cm-box-head">
+            <div>
+              <strong>通过线规则</strong>
+              <small>按「赞成票 ÷ 有效表决票」计算是否通过</small>
+            </div>
+          </div>
+          <div class="cm-approval-grid">
+            <label class="cm-field">
+              <span>赞成 / 通过项</span>
+              <select id="cm-yes-index"></select>
+            </label>
+            <label class="cm-field">
+              <span>弃权项（不计入分母）</span>
+              <select id="cm-abstain-index"></select>
+            </label>
+          </div>
+          <div class="cm-threshold-row">
+            <label class="cm-field">
+              <span>通过条件</span>
+              <div class="cm-threshold-inputs">
+                <select id="cm-pass-op">
+                  <option value="gt">超过（&gt;）</option>
+                  <option value="gte">达到（≥）</option>
+                </select>
+                <div class="cm-pct-wrap">
+                  <input id="cm-pass-pct" type="number" min="0.1" max="100" step="0.1" value="50" />
+                  <span>%</span>
+                </div>
+              </div>
+            </label>
+            <div class="cm-pct-chips">
+              <button type="button" class="mini-tool cm-pct-chip" data-op="gt" data-pct="50">&gt; 50%</button>
+              <button type="button" class="mini-tool cm-pct-chip" data-op="gte" data-pct="66.7">≥ 66.7%</button>
+              <button type="button" class="mini-tool cm-pct-chip" data-op="gte" data-pct="75">≥ 75%</button>
+              <button type="button" class="mini-tool cm-pct-chip" data-op="gte" data-pct="100">全票通过</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="library-actions cm-form-actions">
+          <button id="cm-back" type="button" class="secondary">取消编辑</button>
+          <button id="cm-save" type="submit" class="primary">保存模式</button>
+        </div>
+      </form>
+    </dialog>
+
     <dialog id="history-delete-dialog" class="panel history-delete-dialog"
       aria-labelledby="history-delete-title" aria-describedby="history-delete-detail">
       <form id="history-delete-form">
@@ -662,7 +808,7 @@
         ></textarea>
         <div class="custom-options">
           <div class="option-heading">
-            <label>投票选项 <small>2～6 项，每项最多 24 字</small></label>
+            <label>投票选项 <small>2～10 项，每项最多 24 字</small></label>
             <button type="button" class="text-button add-option">＋ 添加选项</button>
           </div>
           <div class="options"></div>

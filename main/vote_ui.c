@@ -242,8 +242,11 @@ void vote_ui_render(const vote_view_t *view)
     line(root, 50, model->connected ? phase : "连接中断，正在重连", model->connected ? GREEN : 0x9B632B);
     line(root, 82, poll->title, INK);
     if (poll->phase == VOTE_PUBLISHED) {
-        for (int i = 0; i < poll->option_count; i++) {
-            int y = 118 + i * 26;
+        int visible = poll->option_count < 6 ? poll->option_count : 6;
+        int first = model->selected < 6 ? 0 : model->selected - 5;
+        for (int row = 0; row < visible; row++) {
+            int i = first + row;
+            int y = 118 + row * 26;
             snprintf(text, sizeof(text), "%c %s", 'A' + i, poll->options[i]);
             lv_obj_t *option = label(root, 18, y, 109, text, i == model->selected ? GREEN : INK);
             lv_label_set_long_mode(option, i == model->selected ? LV_LABEL_LONG_SCROLL_CIRCULAR : LV_LABEL_LONG_DOT);
@@ -253,7 +256,12 @@ void vote_ui_render(const vote_view_t *view)
             lv_obj_set_style_text_align(count, LV_TEXT_ALIGN_RIGHT, 0);
             if (poll->counts[i] > 0) panel(root, 18, y + 22, 200 * poll->counts[i] / poll->total + 1, 2, SOFT);
         }
-        snprintf(text, sizeof(text), batch ? "共 %d 票 / 确定换题" : "共 %d 票 / 上下查看", poll->total);
+        if (poll->option_count > 6) {
+            snprintf(text, sizeof(text), batch ? "共%d票 %d/%d 确定换题" : "共%d票 %d/%d 上下翻页",
+                     poll->total, model->selected + 1, poll->option_count);
+        } else {
+            snprintf(text, sizeof(text), batch ? "共 %d 票 / 确定换题" : "共 %d 票 / 上下查看", poll->total);
+        }
         footer(root, text);
         return;
     }

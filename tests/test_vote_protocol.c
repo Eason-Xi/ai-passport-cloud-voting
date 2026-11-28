@@ -57,6 +57,18 @@ int main(int argc, char **argv)
     }
     assert(vote_parse_snapshot("{\"v\":1,\"type\":\"state\",\"poll\":null}", &snapshot));
     assert(snapshot.phase == VOTE_IDLE && snapshot.my_choice == -1 && remaining == -1);
+    const char *ten_opts =
+        "{\"v\":1,\"type\":\"state\",\"poll\":{\"id\":\"0123456789abcdef\",\"phase\":\"published\",\"title\":\"十项投票\","
+        "\"options\":[\"一\",\"二\",\"三\",\"四\",\"五\",\"六\",\"七\",\"八\",\"九\",\"十\"],"
+        "\"my_choice\":9,\"counts\":[0,0,0,0,0,0,0,0,0,1],\"total\":1}}";
+    assert(vote_parse_snapshot(ten_opts, &snapshot));
+    assert(snapshot.option_count == 10 && snapshot.my_choice == 9 && snapshot.counts[9] == 1 && !strcmp(snapshot.options[9], "十"));
+    const char *eleven_opts =
+        "{\"v\":1,\"type\":\"state\",\"poll\":{\"id\":\"0123456789abcdef\",\"phase\":\"open\",\"title\":\"超限\","
+        "\"options\":[\"1\",\"2\",\"3\",\"4\",\"5\",\"6\",\"7\",\"8\",\"9\",\"10\",\"11\"],\"my_choice\":-1}}";
+    assert(!vote_parse_snapshot(eleven_opts, &snapshot));
+    assert(vote_parse_snapshot("{\"v\":1,\"type\":\"state\",\"poll\":null,\"standby_reason\":\"excluded\"}", &snapshot));
+    assert(snapshot.phase == VOTE_IDLE && snapshot.my_choice == -1);
     cJSON *literal = vote_parse_json_object("{\"text\":\"\\\\u0000\"}", 128);
     assert(literal && !strcmp(cJSON_GetObjectItem(literal, "text")->valuestring, "\\u0000"));
     cJSON_Delete(literal);

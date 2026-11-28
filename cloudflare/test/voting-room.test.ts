@@ -1155,4 +1155,325 @@ describe("共选 Cloudflare Workers + Durable Objects 主持台", () => {
     d5.close();
     d6.close();
   });
+
+  it("支持自定义可复用投票模式（增删改、4 类规则引擎、冻结快照防失真、题库复用与会场隔离）", async () => {
+    const { cookie, nonce, joinCode } = await loginAdmin();
+
+    // 1. 参数校验与边界防呆
+    expect(
+      (await adminPost(cookie, nonce, "custom_mode_save", {
+        name: "五分评分", // 与内置重名
+        base_kind: "rating",
+        fixed_options: ["低", "高"],
+        weights: [1, 5],
+      })).status,
+    ).toBe(400);
+
+    expect(
+      (await adminPost(cookie, nonce, "custom_mode_save", {
+        name: "无效弃权",
+        base_kind: "approval",
+        fixed_options: ["赞成", "反对"],
+        yes_index: 0,
+        abstain_index: 1, // 仅 2 项时不可设弃权
+        pass_op: "gt",
+        pass_pct: 50,
+      })).status,
+    ).toBe(400);
+
+    expect(
+      (await adminPost(cookie, nonce, "custom_mode_save", {
+        name: "不可能通过",
+        base_kind: "approval",
+        fixed_options: ["赞成", "反对"],
+        yes_index: 0,
+        abstain_index: null,
+        pass_op: "gt", // >100% 不可能成立
+        pass_pct: 100,
+      })).status,
+    ).toBe(400);
+
+    expect(
+      (await adminPost(cookie, nonce, "custom_mode_save", {
+        name: "分值不匹配",
+        base_kind: "rating",
+        fixed_options: ["差", "中", "好"],
+        weights: [1, 2],
+      })).status,
+    ).toBe(400);
+
+    // 2. 创建 4 种不同类型的自定义模式
+    const mApprovalRes = await adminPost(cookie, nonce, "custom_mode_save", {
+      name: "2/3多数表决",
+      guide: "达到 66.7% 通过",
+      base_kind: "approval",
+      fixed_options: ["同意", "反对", "弃权"],
+      yes_index: 0,
+      abstain_index: 2,
+      pass_op: "gte",
+      pass_pct: 66.7,
+    });
+    expect(mApprovalRes.status).toBe(200);
+    const { mode_id: approvalModeId } = (await mApprovalRes.json()) as { mode_id: string };
+
+    // 同会场重名应返回 409
+    expect(
+      (await adminPost(cookie, nonce, "custom_mode_save", {
+        name: "2/3多数表决",
+        base_kind: "single",
+        fixed_options: ["甲", "乙"],
+      })).status,
+    ).toBe(409);
+
+    const { mode_id: ratingModeId } = (await (
+      await adminPost(cookie, nonce, "custom_mode_save", {
+        name: "四档满意度",
+        base_kind: "rating",
+        fixed_options: ["非常满意", "满意", "一般", "不满意"],
+        weights: [10, 7, 4, 0],
+        unit: "分",
+      })
+    ).json()) as { mode_id: string };
+
+    const { mode_id: quizModeId } = (await (
+      await adminPost(cookie, nonce, "custom_mode_save", {
+        name: "是非判断",
+        base_kind: "quiz",
+        fixed_options: ["正确", "错误"],
+      })
+    ).json()) as { mode_id: string };
+
+    const { mode_id: singleModeId } = (await (
+      await adminPost(cookie, nonce, "custom_mode_save", {
+        name: "红蓝对决",
+        base_kind: "single",
+        fixed_options: ["红队", "蓝队"],
+      })
+    ).json()) as { mode_id: string };
+
+    // 验证编辑模式（不冲突自身名称，且生效）
+    expect(
+      (await adminPost(cookie, nonce, "custom_mode_save", {
+        id: singleModeId,
+        name: "红蓝对决",
+        guide: "两队二选一",
+        base_kind: "single",
+        fixed_options: ["红方", "蓝方"],
+      })).status,
+    ).toBe(200);
+
+    // 3. 保存一道引用自定义模式的题库题目，供稍后删除模式后验证快照复用
+    const libQuestionId = "aaaa1111bbbb2222";
+    expect(
+      (await adminPost(cookie, nonce, "library_save", {
+        id: libQuestionId,
+        revision: null,
+        title: "年度提案是否通过",
+        custom_mode_id: approvalModeId,
+      })).status,
+    ).toBe(200);
+
+    // 4. 3 台设备接入并批量发起 4 道自定义模式投票
+    const d1 = await DeviceClient.connect();
+    const d2 = await DeviceClient.connect();
+    const d3 = await DeviceClient.connect();
+    d1.sendJson({ v: 1, type: "hello", device_id: "cc0000000001", code: joinCode });
+    d2.sendJson({ v: 1, type: "hello", device_id: "cc0000000002", code: joinCode });
+    d3.sendJson({ v: 1, type: "hello", device_id: "cc0000000003", code: joinCode });
+    await d1.nextJson();
+    await d2.nextJson();
+    await d3.nextJson();
+
+    const batchRes = await adminPost(cookie, nonce, "create_batch", {
+      questions: [
+        { title: "章程修订案", custom_mode_id: approvalModeId },
+        { title: "本次活动体验", custom_mode_id: ratingModeId },
+        { title: "太阳从东边升起", custom_mode_id: quizModeId, correct_choice: 0 },
+        { title: "支持哪一队", custom_mode_id: singleModeId },
+      ],
+    });
+    expect(batchRes.status).toBe(200);
+    await d1.nextJson();
+    await d2.nextJson();
+    await d3.nextJson();
+
+    const liveState = (await (await workerFetch("/api/state", { headers: { Cookie: cookie } })).json()) as {
+      supports_custom_modes: boolean;
+      custom_modes: Array<{ id: string; name: string }>;
+      batch: { id: string; polls: Array<{ id: string; options: string[]; mode_meta?: { name: string } }> };
+    };
+    expect(liveState.supports_custom_modes).toBe(true);
+    expect(liveState.custom_modes.length).toBe(4);
+    const [q1, q2, q3, q4] = liveState.batch.polls;
+    expect(q1.options).toEqual(["同意", "反对", "弃权"]);
+    expect(q4.options).toEqual(["红方", "蓝方"]);
+
+    // 3 台设备分别投票：
+    // q1（2/3 多数表决，>=66.7%）：2 票同意 + 0 反对 + 1 弃权 => 有效票 2 票全赞成 100% 通过！
+    d1.sendJson({ v: 1, type: "vote", poll_id: q1.id, choice: 0 });
+    await d1.nextJson();
+    d2.sendJson({ v: 1, type: "vote", poll_id: q1.id, choice: 0 });
+    await d2.nextJson();
+    d3.sendJson({ v: 1, type: "vote", poll_id: q1.id, choice: 2 });
+    await d3.nextJson();
+
+    // q2（四档满意度，10/7/4/0）：10 + 7 + 4 = 21 分，平均 7.00 分
+    d1.sendJson({ v: 1, type: "vote", poll_id: q2.id, choice: 0 });
+    await d1.nextJson();
+    d2.sendJson({ v: 1, type: "vote", poll_id: q2.id, choice: 1 });
+    await d2.nextJson();
+    d3.sendJson({ v: 1, type: "vote", poll_id: q2.id, choice: 2 });
+    await d3.nextJson();
+
+    // q3（是非判断，正确=0）：2 对 1 错
+    d1.sendJson({ v: 1, type: "vote", poll_id: q3.id, choice: 0 });
+    await d1.nextJson();
+    d2.sendJson({ v: 1, type: "vote", poll_id: q3.id, choice: 0 });
+    await d2.nextJson();
+    d3.sendJson({ v: 1, type: "vote", poll_id: q3.id, choice: 1 });
+    await d3.nextJson();
+
+    // q4（红蓝对决）
+    d1.sendJson({ v: 1, type: "vote", poll_id: q4.id, choice: 0 });
+    await d1.nextJson();
+
+    // 公布结果并检查 4 种自定义模式的实时统计
+    expect((await adminPost(cookie, nonce, "publish", { poll_id: q1.id })).status).toBe(200);
+    await d1.nextJson();
+    await d2.nextJson();
+    await d3.nextJson();
+
+    const afterPub = (await (await workerFetch("/api/state", { headers: { Cookie: cookie } })).json()) as {
+      batch: {
+        polls: Array<{
+          mode: string;
+          mode_meta?: { name: string };
+          mode_summary: Record<string, unknown>;
+        }>;
+      };
+    };
+    expect(afterPub.batch.polls[0].mode_meta?.name).toBe("2/3多数表决");
+    expect(afterPub.batch.polls[0].mode_summary).toMatchObject({
+      yes: 2,
+      no: 0,
+      abstain: 1,
+      approval_pct: 100,
+      passed: true,
+      pass_pct: 66.7,
+      pass_op: "gte",
+    });
+    expect(afterPub.batch.polls[1].mode_meta?.name).toBe("四档满意度");
+    expect(afterPub.batch.polls[1].mode_summary).toMatchObject({
+      average: 7,
+      total_score: 21,
+      unit: "分",
+    });
+    expect(afterPub.batch.polls[2].mode_meta?.name).toBe("是非判断");
+    expect(afterPub.batch.polls[2].mode_summary).toMatchObject({ correct_count: 2 });
+
+    // 5. 删除所有自定义模式后，历史统计、CSV 与题库旧题快照依然 100% 完整可用！
+    expect((await adminPost(cookie, nonce, "custom_mode_delete", { id: approvalModeId })).status).toBe(200);
+    expect((await adminPost(cookie, nonce, "custom_mode_delete", { id: ratingModeId })).status).toBe(200);
+
+    const csvText = await (
+      await workerFetch(`/api/history/${q1.id}/csv`, { headers: { Cookie: cookie } })
+    ).text();
+    expect(csvText).toContain("2/3多数表决");
+    expect(csvText).toContain("阈值 ≥66.7%");
+    expect(csvText).toContain("四档满意度");
+    expect(csvText).toContain("平均 7.00 分 · 总计 21 分");
+
+    // 读取题库中的旧题并凭借其冻结 mode_meta 快照再次成功发起投票（测试 2 票赞成 1 票反对 = 66.67% < 66.7% 判定为未通过！）
+    const libResp = (await (
+      await workerFetch("/api/question_library", { headers: { Cookie: cookie } })
+    ).json()) as {
+      questions: Array<{
+        id: string;
+        title: string;
+        options: string[];
+        mode: string;
+        mode_meta?: Record<string, unknown>;
+      }>;
+    };
+    const savedLibQ = libResp.questions.find((q) => q.id === libQuestionId)!;
+    expect(savedLibQ.mode_meta).toMatchObject({ name: "2/3多数表决", pass_pct: 66.7, pass_op: "gte" });
+
+    const reuseRes = await adminPost(cookie, nonce, "create", {
+      title: savedLibQ.title,
+      options: savedLibQ.options,
+      mode: savedLibQ.mode,
+      mode_meta: savedLibQ.mode_meta,
+    });
+    expect(reuseRes.status).toBe(200);
+    const snapR2 = await d1.nextJson<{ poll: { id: string } }>();
+    await d2.nextJson();
+    await d3.nextJson();
+
+    // 2 票同意 + 1 票反对 = 66.6667% < 66.7%，必须严格判为未通过
+    d1.sendJson({ v: 1, type: "vote", poll_id: snapR2.poll.id, choice: 0 });
+    await d1.nextJson();
+    d2.sendJson({ v: 1, type: "vote", poll_id: snapR2.poll.id, choice: 0 });
+    await d2.nextJson();
+    d3.sendJson({ v: 1, type: "vote", poll_id: snapR2.poll.id, choice: 1 });
+    await d3.nextJson();
+
+    const r2State = (await (await workerFetch("/api/state", { headers: { Cookie: cookie } })).json()) as {
+      poll: { mode_summary: { passed: boolean; approval_pct: number } };
+    };
+    expect(r2State.poll.mode_summary.passed).toBe(false);
+    expect(r2State.poll.mode_summary.approval_pct).toBeCloseTo(66.67, 1);
+
+    // 6. 验证最多支持 10 个投票选项（常规单选 & 自定义评分均支持 10 项，11 项被 400 拒绝）
+    expect((await adminPost(cookie, nonce, "publish", { poll_id: snapR2.poll.id })).status).toBe(200);
+    await d1.nextJson();
+    await d2.nextJson();
+    await d3.nextJson();
+
+    const elevenOpts = Array.from({ length: 11 }, (_, i) => `选项${i + 1}`);
+    expect(
+      (await adminPost(cookie, nonce, "create", { title: "超出10项", options: elevenOpts })).status,
+    ).toBe(400);
+    expect(
+      (await adminPost(cookie, nonce, "custom_mode_save", {
+        name: "超10项模式",
+        base_kind: "single",
+        fixed_options: elevenOpts,
+      })).status,
+    ).toBe(400);
+
+    const tenOpts = ["一", "二", "三", "四", "五", "六", "七", "八", "九", "十"];
+    const { mode_id: tenRatingId } = (await (
+      await adminPost(cookie, nonce, "custom_mode_save", {
+        name: "十档打分",
+        base_kind: "rating",
+        fixed_options: tenOpts,
+        weights: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+        unit: "分",
+      })
+    ).json()) as { mode_id: string };
+
+    const tenRes = await adminPost(cookie, nonce, "create", {
+      title: "十项评选",
+      custom_mode_id: tenRatingId,
+    });
+    expect(tenRes.status).toBe(200);
+    const snapTen = await d1.nextJson<{ poll: { id: string; options: string[] } }>();
+    expect(snapTen.poll.options).toHaveLength(10);
+    await d2.nextJson();
+    await d3.nextJson();
+
+    // 选择第 10 项（下标 9）应成功计票并汇总为 10 分
+    d1.sendJson({ v: 1, type: "vote", poll_id: snapTen.poll.id, choice: 9 });
+    await d1.nextJson();
+    const tenState = (await (await workerFetch("/api/state", { headers: { Cookie: cookie } })).json()) as {
+      poll: { counts: number[]; total: number; mode_summary: { average: number; total_score: number } };
+    };
+    expect(tenState.poll.total).toBe(1);
+    expect(tenState.poll.counts[9]).toBe(1);
+    expect(tenState.poll.mode_summary).toMatchObject({ average: 10, total_score: 10 });
+
+    d1.close();
+    d2.close();
+    d3.close();
+  });
 });

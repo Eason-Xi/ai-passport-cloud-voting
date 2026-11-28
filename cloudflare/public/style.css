@@ -753,6 +753,7 @@ dialog:not([open]) {
 }
 
 .question-library[open],
+.custom-modes-dialog[open],
 .history-delete-dialog[open] {
   width: min(620px, calc(100% - 28px));
   max-height: 86vh;
@@ -781,10 +782,271 @@ dialog:not([open]) {
 }
 
 .question-library::backdrop,
+.custom-modes-dialog::backdrop,
 .history-delete-dialog::backdrop {
   background: rgba(0, 0, 0, 0.34);
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
+}
+
+/* ==================== 自定义投票模式弹窗 ==================== */
+.cm-browser-top {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cm-browser-top > .primary {
+  align-self: flex-start;
+  min-height: 36px;
+  padding: 7px 18px;
+  font-size: 13px;
+}
+
+.cm-presets {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.cm-presets-label {
+  font-size: 12px;
+  color: var(--label-tertiary);
+}
+
+#cm-list {
+  margin-top: 14px;
+}
+
+.cm-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 0;
+  border-top: 0.5px solid var(--separator);
+}
+
+.cm-item-main {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
+.cm-item-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.cm-item-head h3 {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 600;
+}
+
+.cm-item-tag {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.cm-item-meta {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--label-secondary);
+  overflow-wrap: anywhere;
+}
+
+.cm-item-actions {
+  display: flex;
+  gap: 7px;
+  flex-shrink: 0;
+}
+
+.cm-item-actions button {
+  min-height: 32px;
+  padding: 5px 12px;
+  font-size: 12px;
+}
+
+#cm-form {
+  display: flex;
+  flex-direction: column;
+  gap: 13px;
+}
+
+.cm-field-grid,
+.cm-approval-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@media (max-width: 560px) {
+  .cm-field-grid,
+  .cm-approval-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.cm-field {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  margin: 0;
+}
+
+.cm-toggle-row {
+  padding: 2px 0;
+}
+
+.cm-box {
+  border-radius: var(--radius-md);
+  background: var(--surface-secondary);
+  border: 0.5px solid var(--separator-subtle);
+  padding: 13px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cm-box input,
+.cm-box select {
+  background-color: var(--surface);
+}
+
+.cm-box-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.cm-box-head strong {
+  display: block;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.cm-box-head small {
+  display: block;
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--label-tertiary);
+}
+
+.cm-box-head-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cm-unit-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin: 0;
+  font-size: 12px;
+  color: var(--label-secondary);
+}
+
+.cm-unit-inline input {
+  width: 4.2rem;
+  padding: 4px 8px;
+  min-height: 28px;
+  font-size: 12px;
+  text-align: center;
+}
+
+.cm-option-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 7px;
+}
+
+.cm-option-row:last-child {
+  margin-bottom: 0;
+}
+
+.cm-option-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.cm-weight-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.cm-weight-input {
+  width: 5.2rem;
+  padding: 8px 8px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.cm-weight-unit {
+  font-size: 11.5px;
+  color: var(--label-tertiary);
+  min-width: 14px;
+}
+
+.cm-threshold-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cm-threshold-inputs {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 8px;
+}
+
+.cm-pct-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.cm-pct-wrap input {
+  padding-right: 28px;
+  font-variant-numeric: tabular-nums;
+}
+
+.cm-pct-wrap span {
+  position: absolute;
+  right: 11px;
+  font-size: 12.5px;
+  color: var(--label-tertiary);
+  pointer-events: none;
+}
+
+.cm-pct-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.cm-form-actions {
+  margin-top: 4px;
+}
+
+.cm-form-actions button {
+  min-height: 36px;
+  padding: 7px 18px;
+  font-size: 13px;
 }
 
 #library-browser > .primary {
@@ -3416,4 +3678,83 @@ footer {
 .cloud-auth-switch .text-button {
   font-size: 12.5px;
   color: var(--label-secondary);
+}
+
+/* ==================== 访客只读浏览入口与横幅 ==================== */
+.cloud-guest-entry {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 0.5px solid var(--separator);
+  text-align: center;
+}
+
+.cloud-guest-entry .secondary {
+  min-height: 38px;
+  font-size: 13px;
+  margin-bottom: 6px;
+}
+
+.cloud-guest-note {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--label-tertiary);
+}
+
+#dot.guest {
+  background: var(--accent);
+  box-shadow: 0 0 0 3px rgba(0, 113, 227, 0.16);
+}
+
+.icon-btn.guest-login-btn {
+  background: var(--accent);
+  color: #ffffff;
+  border: 0;
+  font-weight: 500;
+}
+
+.icon-btn.guest-login-btn:hover:not(:disabled) {
+  background: var(--accent-hover, #0077ed);
+  color: #ffffff;
+}
+
+.guest-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+  padding: 12px 16px;
+  border-radius: var(--radius-md);
+  background: linear-gradient(135deg, rgba(0, 113, 227, 0.08), rgba(52, 199, 89, 0.06));
+  border: 0.5px solid rgba(0, 113, 227, 0.22);
+}
+
+.guest-banner-text {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 9px;
+  font-size: 12.5px;
+  color: var(--label);
+  line-height: 1.5;
+}
+
+.guest-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.guest-login-cta {
+  min-height: 32px;
+  padding: 5px 15px;
+  font-size: 12.5px;
+  flex-shrink: 0;
 }
