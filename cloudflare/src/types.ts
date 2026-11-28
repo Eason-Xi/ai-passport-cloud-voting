@@ -107,6 +107,25 @@ export interface HostStateResponse {
   readonly_stage: boolean;
   ws_url: string;
   stage_share_path?: string;
+  user_email?: string | null;
+}
+
+export type AuthMethod = "email" | "password";
+
+export interface AuthStatusResponse {
+  cloud_mode: true;
+  auth_methods: AuthMethod[];
+  email_enabled: boolean;
+  password_configured: boolean;
+  authenticated: boolean;
+  user_email: string | null;
+}
+
+export interface SessionContext {
+  roomId: string;
+  userId: string | null;
+  email: string | null;
+  authType: "email" | "password" | "local";
 }
 
 export interface ReportQuestion {
@@ -152,11 +171,13 @@ export interface LibraryQuestion {
 }
 
 export interface SocketAttachment {
+  roomId: string | null;
   deviceId: string | null;
   viewedId: string | null;
   authed: boolean;
   connectedAtMs: number;
   recentMs: number[];
+  clientIp?: string;
 }
 
 export interface ParsedQuestion {

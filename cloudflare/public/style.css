@@ -463,6 +463,79 @@ main {
   text-overflow: ellipsis;
 }
 
+.join-code-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 6px 0 4px;
+}
+
+.join-code-form input {
+  width: 92px;
+  min-width: 0;
+  padding: 5px 10px;
+  border-radius: var(--radius-sm);
+  border: 0.5px solid var(--control-border);
+  background: var(--surface-secondary);
+  font-family: var(--font-mono);
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  text-align: center;
+  color: var(--label);
+  font-variant-numeric: tabular-nums;
+}
+
+.join-code-form input:focus {
+  outline: none;
+  background: var(--surface);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-ring);
+}
+
+.code-action-btn {
+  padding: 5px 10px;
+  min-height: 30px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: var(--control-fill);
+  color: var(--label);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.code-action-btn:hover:not(:disabled) {
+  background: var(--control-fill-hover);
+}
+
+.code-action-btn.primary {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.code-action-btn.primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+
+.code-action-btn.ghost {
+  background: transparent;
+  color: var(--label-secondary);
+  padding: 5px 6px;
+}
+
+.code-action-btn.ghost:hover:not(:disabled) {
+  color: var(--label);
+}
+
+.text-button.danger-link {
+  color: var(--red-ink);
+}
+
+.text-button.danger-link:hover:not(:disabled) {
+  color: var(--red-hover);
+}
+
 .metrics {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -2809,7 +2882,8 @@ footer {
     font-size: 15.5px;
   }
   .brand-text small,
-  .local {
+  .local,
+  .account-pill {
     display: none;
   }
   .topbar-actions {
@@ -3035,5 +3109,77 @@ footer {
 
 .cloud-login-error {
   color: var(--red-ink);
+  margin: 10px 0 0;
+}
+
+.account-pill {
+  display: inline-flex;
+  align-items: center;
+  max-width: 190px;
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  background: var(--control-fill);
+  color: var(--label-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.icon-btn.logout-btn {
+  border: 0.5px solid var(--control-border);
+  color: var(--label);
+}
+
+.icon-btn.logout-btn:hover:not(:disabled) {
+  border-color: var(--red-border);
+  background: var(--red-soft);
+  color: var(--red-ink);
+}
+
+.icon-btn.logout-btn:hover:not(:disabled) svg {
+  color: var(--red-ink);
+}
+
+.otp-sent-hint {
   margin: 0 0 12px;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.45;
+  word-break: break-all;
+}
+
+.otp-input {
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: 24px;
+  font-weight: 600;
+  letter-spacing: 0.28em;
+  padding: 10px 14px;
+  font-variant-numeric: tabular-nums;
+}
+
+.otp-aux-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin: -4px 0 14px;
+  font-size: 12.5px;
+}
+
+.cloud-auth-switch {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 0.5px solid var(--separator);
+  text-align: center;
+}
+
+.cloud-auth-switch .text-button {
+  font-size: 12.5px;
+  color: var(--label-secondary);
 }

@@ -6,6 +6,12 @@ const stageToken = pageParams.get("stage_token") || "";
 
 let state = null;
 let authRequired = false;
+let authCapabilities = null;
+let authMode = "email";
+let emailOtpStep = "input";
+let emailOtpTarget = "";
+let emailResendUntil = 0;
+let emailResendTimer = null;
 let cloudAutoOpened = false;
 let busy = false;
 let coverage = [];
@@ -1071,7 +1077,11 @@ function updateButtons() {
   updateEditor();
   $("rotate-code-btn").hidden = !state?.supports_rotate_join_code;
   $("rotate-code-btn").disabled = busy || !state?.supports_rotate_join_code;
-  $("btn-logout").hidden = !state?.cloud_mode;
+  if (!state?.supports_rotate_join_code) $("join-code-form").hidden = true;
+  $("join-code-save").disabled = busy;
+  $("join-code-random").disabled = busy;
+  const logoutBtn = $("btn-logout");
+  if (logoutBtn) logoutBtn.hidden = authRequired || (state ? !state.cloud_mode : false);
   $("history-delete-submit").disabled = busy || !state?.supports_history_delete;
   $("history-delete-cancel").disabled = busy;
   document.querySelectorAll(".history-delete-button").forEach((button) => {
@@ -1305,11 +1315,30 @@ function renderDevices(batch) {
       detail.className = `device-status${d.voted ? " done" : ""}`;
       box.append(detail);
 
-      if (!d.online) {
+      if (d.online) {
+        if (state?.cloud_mode) {
+          const kick = document.createElement("button");
+          kick.type = "button";
+          kick.className = "text-button danger-link";
+          kick.textContent = "踢出设备";
+          kick.disabled = busy;
+          kick.onclick = async () => {
+            const label = d.alias || d.id.toUpperCase();
+            if (!window.confirm(`确定将「${label}」移出当前会场？移出后设备将立即断开，需更换入场码才能重新加入。`)) {
+              return;
+            }
+            if (await action("kick", { device_id: d.id })) {
+              showToast(`已将 ${label} 移出会场`);
+            }
+          };
+          box.append(kick);
+        }
+      } else {
         const remove = document.createElement("button");
         remove.type = "button";
         remove.className = "text-button";
         remove.textContent = "移除登记";
+        remove.disabled = busy;
         remove.onclick = () => action("forget", { device_id: d.id });
         box.append(remove);
       }
@@ -1338,7 +1367,9 @@ function renderOpenJoin() {
   if (!state?.supports_open_join) {
     btn.hidden = true;
     if (state?.cloud_mode) {
-      $("session-sub").textContent = "云端会场 · 投票器填入下方接入地址与 6 位入场码即可加入";
+      $("session-sub").textContent = state.user_email
+        ? `独立会场（${state.user_email}）· 投票器填入云端地址与 4 位入场码即可加入`
+        : "云端会场 · 投票器填入下方接入地址与 4 位入场码即可加入";
     }
     return;
   }
@@ -1393,6 +1424,17 @@ function render() {
     $("runtime-badge").textContent = "云端运行";
     $("footer-brand").textContent = "共选云投 · 随时随地多人互动投票器";
     $("footer-hint").textContent = "由 Cloudflare 边缘云托管 · 无需电脑客户端 · 按 F 进入大屏模式";
+    const accountEl = $("user-account-pill");
+    if (accountEl) {
+      if (state.user_email) {
+        accountEl.textContent = state.user_email;
+        accountEl.title = `当前账号：${state.user_email}`;
+        accountEl.hidden = false;
+      } else {
+        accountEl.textContent = "";
+        accountEl.hidden = true;
+      }
+    }
   }
 
   const maxDevices = state.max_devices || 10;
@@ -1530,7 +1572,7 @@ function render() {
   let discoveryText = "自动发现未开启，请使用下方手动地址";
   if (state.cloud_mode) {
     discoveryText = "云端主持台在线 · 任意 Wi-Fi / 热点均可接入";
-    $("network-guide").textContent = "手机扫投票器二维码配网，填入下方云端地址和 6 位入场码。";
+    $("network-guide").textContent = "手机扫投票器二维码配网，填入下方云端地址和 4 位入场码。";
     $("manual-net-summary").textContent = "投票器云端接入地址（WSS）";
     $("copy-address").textContent = "复制接入地址";
     $("copy-stage-link").hidden = !state.stage_share_path;
@@ -1596,24 +1638,236 @@ function stepBatchQuestion(delta) {
   render();
 }
 
-function setCloudLoginVisible(visible, errorMessage = "") {
-  authRequired = visible;
-  $("cloud-login").hidden = !visible;
+function setCloudLoginError(message = "") {
   const errEl = $("cloud-login-error");
-  errEl.textContent = errorMessage;
-  errEl.hidden = !errorMessage;
-  if (visible) {
-    $("cloud-login-password").focus();
+  errEl.textContent = message;
+  errEl.hidden = !message;
+}
+
+function updateResendButton() {
+  const btn = $("cloud-otp-resend");
+  const leftSec = Math.max(0, Math.ceil((emailResendUntil - Date.now()) / 1000));
+  if (leftSec > 0) {
+    btn.disabled = true;
+    btn.textContent = `${leftSec}s 后重发`;
+  } else {
+    btn.disabled = false;
+    btn.textContent = "重新发送";
+    if (emailResendTimer) {
+      clearInterval(emailResendTimer);
+      emailResendTimer = null;
+    }
   }
 }
 
-$("cloud-login-form").onsubmit = async (event) => {
+function startEmailCooldown(seconds) {
+  emailResendUntil = Date.now() + Math.max(1, seconds) * 1000;
+  updateResendButton();
+  if (emailResendTimer) clearInterval(emailResendTimer);
+  emailResendTimer = setInterval(updateResendButton, 500);
+}
+
+function resetEmailOtpFlow() {
+  emailOtpStep = "input";
+  emailOtpTarget = "";
+  $("cloud-login-email").readOnly = false;
+  $("cloud-login-code").value = "";
+  $("cloud-login-code").required = false;
+  $("cloud-otp-group").hidden = true;
+  $("cloud-email-submit").textContent = "获取验证码";
+}
+
+function renderCloudLoginMode() {
+  const emailEnabled = Boolean(authCapabilities?.email_enabled);
+  const passwordConfigured = Boolean(authCapabilities?.password_configured);
+
+  if (authMode === "email" && !emailEnabled && passwordConfigured) {
+    authMode = "password";
+  } else if (authMode === "password" && !passwordConfigured && emailEnabled) {
+    authMode = "email";
+  }
+
+  const useEmail = authMode === "email" && emailEnabled;
+  const usePassword = authMode === "password" && passwordConfigured;
+
+  $("cloud-email-form").hidden = !useEmail;
+  $("cloud-password-form").hidden = !usePassword;
+
+  if (useEmail) {
+    $("cloud-login-title").textContent = "共选云投 · 邮箱登录";
+    $("cloud-login-sub").textContent = "输入邮箱接收 6 位验证码，拥有你的独立投票会场";
+  } else if (usePassword) {
+    $("cloud-login-title").textContent = "共选云投 · 主持台登录";
+    $("cloud-login-sub").textContent = "输入管理员密码，手机或浏览器随时随地控场";
+  } else {
+    $("cloud-login-title").textContent = "共选云投 · 尚未配置登录方式";
+    $("cloud-login-sub").textContent = "请先在服务端配置发信服务（EMAIL_FROM）或管理密码（ADMIN_PASSWORD）";
+  }
+
+  const canSwitch = emailEnabled && passwordConfigured;
+  $("cloud-auth-switch").hidden = !canSwitch;
+  if (canSwitch) {
+    $("cloud-auth-switch-btn").textContent = useEmail
+      ? "使用管理员密码登录（默认会场）"
+      : "返回邮箱验证码登录（独立会场）";
+  }
+}
+
+async function ensureAuthCapabilities() {
+  if (authCapabilities) return authCapabilities;
+  try {
+    const res = await fetch("/api/auth/status", { cache: "no-store" });
+    if (res.ok) {
+      authCapabilities = await res.json();
+      authMode = authCapabilities.email_enabled ? "email" : "password";
+      return authCapabilities;
+    }
+  } catch {
+    // ignore network failure and fall back to password form
+  }
+  return { email_enabled: false, password_configured: true };
+}
+
+function setCloudLoginVisible(visible, errorMessage = "") {
+  authRequired = visible;
+  $("cloud-login").hidden = !visible;
+  setCloudLoginError(errorMessage);
+  if (!visible) return;
+
+  ensureAuthCapabilities().then(() => {
+    if (!authRequired) return;
+    renderCloudLoginMode();
+    if (!$("cloud-email-form").hidden) {
+      if (emailOtpStep === "verify") $("cloud-login-code").focus();
+      else $("cloud-login-email").focus();
+    } else if (!$("cloud-password-form").hidden) {
+      $("cloud-login-password").focus();
+    }
+  });
+}
+
+async function requestEmailOtpCode() {
+  const emailInput = $("cloud-login-email");
+  const email = emailInput.value.trim();
+  if (!email) {
+    setCloudLoginError("请输入有效的邮箱地址");
+    emailInput.focus();
+    return false;
+  }
+  const submitBtn = $("cloud-email-submit");
+  const resendBtn = $("cloud-otp-resend");
+  submitBtn.disabled = true;
+  resendBtn.disabled = true;
+  setCloudLoginError("");
+  try {
+    const response = await fetch("/api/auth/email/request", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email }),
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      if (result.retry_after_seconds) {
+        startEmailCooldown(result.retry_after_seconds);
+      }
+      setCloudLoginError(result.error || "验证码发送失败，请稍后重试");
+      return false;
+    }
+    emailOtpTarget = result.email || email.toLowerCase();
+    emailInput.value = emailOtpTarget;
+    emailInput.readOnly = true;
+    emailOtpStep = "verify";
+    $("cloud-otp-sent").textContent = `验证码已发送至 ${emailOtpTarget}（5 分钟内有效）`;
+    $("cloud-otp-group").hidden = false;
+    $("cloud-login-code").required = true;
+    $("cloud-email-submit").textContent = "验证并进入主持台";
+    startEmailCooldown(result.cooldown_seconds || 60);
+    $("cloud-login-code").focus();
+    showToast("验证码已发送，请查收邮件");
+    return true;
+  } catch {
+    setCloudLoginError("无法连接云端主持服务，请检查网络");
+    return false;
+  } finally {
+    submitBtn.disabled = false;
+    updateResendButton();
+  }
+}
+
+$("cloud-login-code").oninput = (event) => {
+  const digits = event.target.value.replace(/\D+/g, "").slice(0, 6);
+  if (event.target.value !== digits) event.target.value = digits;
+};
+
+$("cloud-otp-resend").onclick = () => {
+  if ($("cloud-otp-resend").disabled) return;
+  requestEmailOtpCode();
+};
+
+$("cloud-otp-change-email").onclick = () => {
+  resetEmailOtpFlow();
+  setCloudLoginError("");
+  $("cloud-login-email").focus();
+};
+
+$("cloud-auth-switch-btn").onclick = () => {
+  authMode = authMode === "email" ? "password" : "email";
+  setCloudLoginError("");
+  renderCloudLoginMode();
+  if (!$("cloud-email-form").hidden) {
+    if (emailOtpStep === "verify") $("cloud-login-code").focus();
+    else $("cloud-login-email").focus();
+  } else if (!$("cloud-password-form").hidden) {
+    $("cloud-login-password").focus();
+  }
+};
+
+$("cloud-email-form").onsubmit = async (event) => {
   event.preventDefault();
-  const submitBtn = $("cloud-login-submit");
+  if (emailOtpStep === "input") {
+    await requestEmailOtpCode();
+    return;
+  }
+  const code = $("cloud-login-code").value.replace(/\D+/g, "");
+  if (code.length !== 6) {
+    setCloudLoginError("请输入邮件中的 6 位数字验证码");
+    $("cloud-login-code").focus();
+    return;
+  }
+  const submitBtn = $("cloud-email-submit");
+  submitBtn.disabled = true;
+  setCloudLoginError("");
+  try {
+    const response = await fetch("/api/auth/email/verify", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: emailOtpTarget || $("cloud-login-email").value.trim(), code }),
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      setCloudLoginError(result.error || "验证码无效，请重试");
+      $("cloud-login-code").select();
+      return;
+    }
+    resetEmailOtpFlow();
+    $("cloud-login-email").value = "";
+    resetRoomViewCache();
+    setCloudLoginVisible(false);
+    await refresh();
+  } catch {
+    setCloudLoginError("无法连接云端主持服务，请检查网络");
+  } finally {
+    submitBtn.disabled = false;
+  }
+};
+
+$("cloud-password-form").onsubmit = async (event) => {
+  event.preventDefault();
+  const submitBtn = $("cloud-password-submit");
   const password = $("cloud-login-password").value;
   if (!password) return;
   submitBtn.disabled = true;
-  $("cloud-login-error").hidden = true;
+  setCloudLoginError("");
   try {
     const response = await fetch("/api/auth/login", {
       method: "POST",
@@ -1622,18 +1876,42 @@ $("cloud-login-form").onsubmit = async (event) => {
     });
     const result = await response.json().catch(() => ({}));
     if (!response.ok) {
-      setCloudLoginVisible(true, result.error || "登录失败，请重试");
+      setCloudLoginError(result.error || "登录失败，请重试");
       return;
     }
     $("cloud-login-password").value = "";
+    resetRoomViewCache();
     setCloudLoginVisible(false);
     await refresh();
   } catch {
-    setCloudLoginVisible(true, "无法连接云端主持服务，请检查网络");
+    setCloudLoginError("无法连接云端主持服务，请检查网络");
   } finally {
     submitBtn.disabled = false;
   }
 };
+
+function resetRoomViewCache() {
+  historyHead = undefined;
+  historyCount = undefined;
+  historyBefore = null;
+  renderedDevices = null;
+  editingPoll = null;
+  editingAliasDevice = null;
+  editorRound = null;
+  appendBatch = null;
+  appendAttempt = null;
+  lastPollId = null;
+  lastPollPhase = null;
+  deviceLimitDirty = false;
+  $("history-list").replaceChildren();
+  $("device-list").replaceChildren();
+  $("join-code-form").hidden = true;
+  const accountEl = $("user-account-pill");
+  if (accountEl) {
+    accountEl.textContent = "";
+    accountEl.hidden = true;
+  }
+}
 
 $("btn-logout").onclick = async () => {
   try {
@@ -1642,14 +1920,66 @@ $("btn-logout").onclick = async () => {
     // ignore network failure
   }
   state = null;
+  authCapabilities = null;
+  resetEmailOtpFlow();
+  resetRoomViewCache();
   setCloudLoginVisible(true);
 };
 
-$("rotate-code-btn").onclick = async () => {
+function setJoinCodeEditorVisible(visible) {
+  const form = $("join-code-form");
+  form.hidden = !visible;
+  if (visible) {
+    const input = $("join-code-input");
+    input.value = state?.join_code || "";
+    input.focus();
+    input.select();
+  }
+}
+
+$("rotate-code-btn").onclick = () => {
   if (!state?.supports_rotate_join_code || busy) return;
-  if (!window.confirm("更换新的 6 位入场码？已在线的投票器不受影响，新接入设备需使用新码。")) return;
+  setJoinCodeEditorVisible($("join-code-form").hidden);
+};
+
+$("join-code-input").oninput = (event) => {
+  const digits = event.target.value.replace(/\D+/g, "").slice(0, 4);
+  if (event.target.value !== digits) event.target.value = digits;
+};
+
+$("join-code-input").onkeydown = (event) => {
+  if (event.key === "Escape") {
+    event.preventDefault();
+    setJoinCodeEditorVisible(false);
+  }
+};
+
+$("join-code-cancel").onclick = () => setJoinCodeEditorVisible(false);
+
+$("join-code-form").onsubmit = async (event) => {
+  event.preventDefault();
+  if (!state?.supports_rotate_join_code || busy) return;
+  const code = $("join-code-input").value.replace(/\D+/g, "");
+  if (code.length !== 4) {
+    notice("请输入 4 位纯数字入场码。");
+    $("join-code-input").focus();
+    return;
+  }
+  if (code === state.join_code) {
+    setJoinCodeEditorVisible(false);
+    return;
+  }
+  if (await action("rotate_join_code", { code })) {
+    setJoinCodeEditorVisible(false);
+    showToast(`入场码已设为 ${state?.join_code || code}`);
+  }
+};
+
+$("join-code-random").onclick = async () => {
+  if (!state?.supports_rotate_join_code || busy) return;
   if (await action("rotate_join_code", {})) {
-    showToast(`已切换新入场码 ${state?.join_code || ""}`);
+    setJoinCodeEditorVisible(false);
+    showToast(`已随机切换为新入场码 ${state?.join_code || ""}`);
   }
 };
 

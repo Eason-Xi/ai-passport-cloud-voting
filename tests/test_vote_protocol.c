@@ -61,15 +61,15 @@ int main(int argc, char **argv)
     assert(literal && !strcmp(cJSON_GetObjectItem(literal, "text")->valuestring, "\\u0000"));
     cJSON_Delete(literal);
     char extracted[7] = {0};
-    cJSON *with_code = vote_parse_json_object("{\"v\":1,\"type\":\"state\",\"poll\":null,\"join_code\":\"042918\"}", 128);
-    assert(with_code && vote_extract_join_code(with_code, extracted) && !strcmp(extracted, "042918"));
+    cJSON *with_code = vote_parse_json_object("{\"v\":1,\"type\":\"state\",\"poll\":null,\"join_code\":\"0429\"}", 128);
+    assert(with_code && vote_extract_join_code(with_code, extracted) && !strcmp(extracted, "0429"));
     cJSON_Delete(with_code);
     const char *bad_codes[] = {
         "{\"v\":1,\"type\":\"state\",\"poll\":null}",
-        "{\"join_code\":\"12345\"}",
-        "{\"join_code\":\"1234567\"}",
-        "{\"join_code\":\"12345a\"}",
-        "{\"join_code\":123456}"
+        "{\"join_code\":\"123\"}",
+        "{\"join_code\":\"123456\"}",
+        "{\"join_code\":\"123a\"}",
+        "{\"join_code\":1234}"
     };
     for (size_t i = 0; i < sizeof(bad_codes)/sizeof(bad_codes[0]); i++) {
         cJSON *obj = vote_parse_json_object(bad_codes[i], 128);

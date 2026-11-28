@@ -57,13 +57,22 @@
             </svg>
             <span>大屏投屏</span>
           </a>
+          <span class="account-pill cloud-only" id="user-account-pill" hidden></span>
           <button
             type="button"
-            class="icon-btn cloud-only"
+            class="icon-btn cloud-only logout-btn"
             id="btn-logout"
             title="退出主持台登录"
-            hidden
           >
+            <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path
+                d="M12.5 6V4.5A1.5 1.5 0 0 0 11 3H5.5A1.5 1.5 0 0 0 4 4.5v11A1.5 1.5 0 0 0 5.5 17H11a1.5 1.5 0 0 0 1.5-1.5V14M8.5 10h8m0 0-2.5-2.5M16.5 10 14 12.5"
+                stroke="currentColor"
+                stroke-width="1.5"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
             <span>退出</span>
           </button>
         </div>
@@ -92,10 +101,10 @@
                 type="button"
                 class="copy-chip"
                 id="rotate-code-btn"
-                title="生成新的 6 位入场码"
+                title="自定义或随机更换 4 位入场码"
                 hidden
               >
-                <span>换码</span>
+                <span>改码</span>
               </button>
               <button type="button" class="copy-chip" id="copy-code">
                 <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -118,9 +127,25 @@
               </button>
             </div>
           </div>
-          <strong id="join-code">------</strong>
+          <strong id="join-code">----</strong>
+          <form id="join-code-form" class="join-code-form" hidden>
+            <input
+              id="join-code-input"
+              type="text"
+              inputmode="numeric"
+              pattern="[0-9]{4}"
+              maxlength="4"
+              autocomplete="off"
+              placeholder="4 位数字"
+              aria-label="自定义 4 位入场码"
+              required
+            />
+            <button type="submit" class="code-action-btn primary" id="join-code-save">保存</button>
+            <button type="button" class="code-action-btn" id="join-code-random" title="随机生成新 4 位入场码">随机</button>
+            <button type="button" class="code-action-btn ghost" id="join-code-cancel">取消</button>
+          </form>
           <p class="session-sub" id="session-sub">
-            随时随地有网即投 · 投票器填入云端地址与 6 位入场码即可加入
+            随时随地有网即投 · 投票器填入云端地址与 4 位入场码即可加入
           </p>
         </div>
 
@@ -341,7 +366,7 @@
                   <i class="discovery-dot" aria-hidden="true"></i>
                   <span id="discovery-status">云端主持台在线 · 任意 Wi-Fi / 热点均可接入</span>
                 </span>
-                <p id="network-guide">手机扫投票器屏幕二维码，连上 2.4 GHz Wi-Fi 并填入下方云端地址与 6 位入场码。</p>
+                <p id="network-guide">手机扫投票器屏幕二维码，连上 2.4 GHz Wi-Fi 并填入下方云端地址与 4 位入场码。</p>
               </div>
               <details class="manual-net" id="manual-net-box" open>
                 <summary id="manual-net-summary">投票器云端接入地址（WSS）</summary>
@@ -402,27 +427,68 @@
       <button type="button" class="mobile-nav-btn" data-target="history">历史</button>
     </nav>
 
-    <!-- 云端主持台登录遮罩（仅启用云端鉴权且未登录时显示） -->
+    <!-- 云端主持台登录遮罩（支持多用户邮箱验证码登录与管理员密码回退） -->
     <div id="cloud-login" class="cloud-login" role="dialog" aria-modal="true" aria-labelledby="cloud-login-title" hidden>
-      <form id="cloud-login-form" class="cloud-login-card">
+      <div class="cloud-login-card">
         <div class="cloud-login-brand">
           <span class="mark" aria-hidden="true">共</span>
           <div>
             <h2 id="cloud-login-title">共选云投 · 主持台登录</h2>
-            <p id="cloud-login-sub">输入管理员密码，手机或浏览器随时随地控场</p>
+            <p id="cloud-login-sub">邮箱验证码登录，立即拥有专属独立投票会场</p>
           </div>
         </div>
-        <label for="cloud-login-password">管理员密码</label>
-        <input
-          id="cloud-login-password"
-          type="password"
-          autocomplete="current-password"
-          required
-          placeholder="输入部署时设置的 ADMIN_PASSWORD"
-        />
+
+        <form id="cloud-email-form" hidden>
+          <label for="cloud-login-email">邮箱地址</label>
+          <input
+            id="cloud-login-email"
+            type="email"
+            autocomplete="email"
+            inputmode="email"
+            required
+            placeholder="输入你的邮箱，例如 name@example.com"
+          />
+          <div id="cloud-otp-group" hidden>
+            <p id="cloud-otp-sent" class="otp-sent-hint"></p>
+            <label for="cloud-login-code">6 位验证码</label>
+            <input
+              id="cloud-login-code"
+              class="otp-input"
+              type="text"
+              inputmode="numeric"
+              pattern="[0-9]{6}"
+              maxlength="6"
+              autocomplete="one-time-code"
+              placeholder="000000"
+            />
+            <div class="otp-aux-row">
+              <button type="button" class="text-button" id="cloud-otp-resend">重新发送</button>
+              <button type="button" class="text-button" id="cloud-otp-change-email">更换邮箱</button>
+            </div>
+          </div>
+          <button type="submit" class="primary full-btn" id="cloud-email-submit">获取验证码</button>
+        </form>
+
+        <form id="cloud-password-form" hidden>
+          <label for="cloud-login-password">管理员密码</label>
+          <input
+            id="cloud-login-password"
+            type="password"
+            autocomplete="current-password"
+            required
+            placeholder="输入部署时设置的 ADMIN_PASSWORD"
+          />
+          <button type="submit" class="primary full-btn" id="cloud-password-submit">进入主持台</button>
+        </form>
+
         <p id="cloud-login-error" class="help cloud-login-error" role="status" hidden></p>
-        <button type="submit" class="primary full-btn" id="cloud-login-submit">进入主持台</button>
-      </form>
+
+        <div id="cloud-auth-switch" class="cloud-auth-switch" hidden>
+          <button type="button" class="text-button" id="cloud-auth-switch-btn">
+            使用管理员密码登录（默认会场）
+          </button>
+        </div>
+      </div>
     </div>
 
     <!-- 现场大屏 / 投屏模式 -->
@@ -444,7 +510,7 @@
         <div class="stage-meta">
           <div class="stage-stat">
             <span>入场码</span>
-            <strong id="stage-code">------</strong>
+            <strong id="stage-code">----</strong>
           </div>
           <div class="stage-stat">
             <span>在线设备</span>
@@ -466,7 +532,7 @@
         <div id="stage-empty" class="stage-empty">
           <div class="stage-waiting-ring" aria-hidden="true"></div>
           <h2>等待主持人发起投票</h2>
-          <p>请使用投票器连上 2.4 GHz Wi-Fi，输入云端地址与上方 6 位入场码即可参与。</p>
+          <p>请使用投票器连上 2.4 GHz Wi-Fi，输入云端地址与上方 4 位入场码即可参与。</p>
         </div>
 
         <div id="stage-content" class="stage-content" hidden>

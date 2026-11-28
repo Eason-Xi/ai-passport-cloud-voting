@@ -154,13 +154,14 @@ void vote_switch_open_menu(vote_switch_t *sw)
 {
     memset(sw, 0, sizeof(*sw));
     sw->mode = VOTE_SWITCH_MENU;
-    memcpy(sw->code, "000000", 7);
+    memcpy(sw->code, "0000", 5);
 }
 
 void vote_switch_open_code(vote_switch_t *sw, const char *hint)
 {
-    if (strlen(sw->code) != 6 || strspn(sw->code, "0123456789") != 6) {
-        memcpy(sw->code, "000000", 7);
+    if (strlen(sw->code) != 4 || strspn(sw->code, "0123456789") != 4) {
+        memset(sw->code, 0, sizeof(sw->code));
+        memcpy(sw->code, "0000", 5);
     }
     sw->mode = VOTE_SWITCH_CODE;
     sw->open_join = false;
@@ -177,18 +178,9 @@ void vote_switch_close(vote_switch_t *sw)
 vote_switch_action_t vote_switch_key(vote_switch_t *sw, vote_key_t key, bool double_click)
 {
     if (sw->mode == VOTE_SWITCH_MENU) {
-        if (key == VOTE_UP) sw->menu_index = (sw->menu_index + 2) % 3;
-        else if (key == VOTE_DOWN) sw->menu_index = (sw->menu_index + 1) % 3;
+        if (key == VOTE_UP || key == VOTE_DOWN) sw->menu_index = (sw->menu_index + 1) % 2;
         else {
             if (sw->menu_index == 0) {
-                sw->open_join = true;
-                sw->mode = VOTE_SWITCH_SCAN;
-                sw->failed = false;
-                sw->host_count = 0;
-                switch_set_hint(sw, "正在搜索开放入场的主持台");
-                return VOTE_SW_ACT_SCAN_OPEN;
-            }
-            if (sw->menu_index == 1) {
                 vote_switch_open_code(sw, "");
                 return VOTE_SW_ACT_NONE;
             }
@@ -221,7 +213,7 @@ vote_switch_action_t vote_switch_key(vote_switch_t *sw, vote_key_t key, bool dou
             sw->hint[0] = 0;
             return VOTE_SW_ACT_NONE;
         }
-        if (sw->cursor < 5) {
+        if (sw->cursor < 3) {
             sw->cursor++;
             sw->failed = false;
             sw->hint[0] = 0;

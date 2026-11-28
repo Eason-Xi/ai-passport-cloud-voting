@@ -9,6 +9,11 @@ export const MAX_ADMIN_BODY_BYTES = 128 * 1024;
 export const MAX_BATCH_POLLS = 50;
 export const MAX_DEADLINE_MS = 253402300799999; // 公历 9999 年末的 Unix 毫秒数
 export const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 天
+export const OTP_TTL_MS = 5 * 60 * 1000; // 验证码有效期 5 分钟
+export const OTP_COOLDOWN_MS = 60 * 1000; // 同邮箱发送冷却 60 秒
+export const OTP_MAX_ATTEMPTS = 5; // 单次验证码最多错误尝试 5 次
+export const OTP_HOURLY_EMAIL_LIMIT = 5; // 同邮箱每小时最多发送 5 次
+export const OTP_HOURLY_IP_LIMIT = 15; // 同 IP 每小时最多发送 15 次
 
 export const MODE_LABELS: Record<PollMode, string> = {
   single: "普通单选",
@@ -174,16 +179,25 @@ export function randomHex(bytes: number): string {
   return Array.from(buf, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-export function randomJoinCode(): string {
-  // 拒绝采样，保证 000000..999999 严格均匀分布
-  const limit = Math.floor(0x100000000 / 1_000_000) * 1_000_000;
+export function randomDigits(length: number): string {
+  // 拒绝采样，保证 0..10^length-1 严格均匀分布
+  const modulo = 10 ** length;
+  const limit = Math.floor(0x100000000 / modulo) * modulo;
   const buf = new Uint32Array(1);
   while (true) {
     crypto.getRandomValues(buf);
     if (buf[0] < limit) {
-      return String(buf[0] % 1_000_000).padStart(6, "0");
+      return String(buf[0] % modulo).padStart(length, "0");
     }
   }
+}
+
+export function randomJoinCode(): string {
+  return randomDigits(4);
+}
+
+export function randomOtpCode(): string {
+  return randomDigits(6);
 }
 
 export async function sha256Hex(value: string): Promise<string> {
@@ -198,6 +212,42 @@ export async function timingSafeEqualStrings(a: string, b: string): Promise<bool
     crypto.subtle.digest("SHA-256", encoder.encode(b)),
   ]);
   return crypto.subtle.timingSafeEqual(hashA, hashB);
+}
+
+const EMAIL_RE = /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+
+export function normalizeEmail(raw: unknown): string {
+  if (typeof raw !== "string") {
+    throw new ValidationError("请输入有效的邮箱地址");
+  }
+  const email = raw.trim().toLowerCase();
+  if (email.length < 5 || email.length > 254 || !EMAIL_RE.test(email)) {
+    throw new ValidationError("邮箱格式无效，请检查后重试");
+  }
+  const [local] = email.split("@");
+  if (!local || local.length > 64 || local.startsWith(".") || local.endsWith(".") || local.includes("..")) {
+    throw new ValidationError("邮箱格式无效，请检查后重试");
+  }
+  return email;
+}
+
+export function isEmailAllowed(email: string, allowListRaw?: string): boolean {
+  if (!allowListRaw || !allowListRaw.trim()) return true;
+  const rules = allowListRaw
+    .split(/[,\n;\s]+/)
+    .map((item) => item.trim().toLowerCase())
+    .filter(Boolean);
+  if (rules.length === 0) return true;
+  return rules.some((rule) => (rule.startsWith("@") ? email.endsWith(rule) : email === rule));
+}
+
+export function escapeHtml(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
 }
 
 function csvEscape(cell: string | number): string {

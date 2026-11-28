@@ -34,7 +34,17 @@
   ],
   "vars": {
     "ROOM_NAME": "default"
+    // 如需启用多用户邮箱验证码登录（每人独立会场），配置发件人并选择以下任一发信后端：
+    // "EMAIL_FROM": "noreply@example.com",
+    // "EMAIL_FROM_NAME": "共选云投"
+    // 1) Cloudflare 原生 Email Sending：取消下方 send_email 注释并在 Cloudflare 开通域名发信
+    // 2) Resend HTTP API：执行 `npx wrangler secret put RESEND_API_KEY`
   },
+  // "send_email": [
+  //   {
+  //     "name": "EMAIL"
+  //   }
+  // ],
   "observability": {
     "enabled": true,
     "logs": {

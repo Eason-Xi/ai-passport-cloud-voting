@@ -36,8 +36,8 @@
     <div id="password-row"><label for="password">Wi-Fi 密码</label><input id="password" type="password" maxlength="63" autocomplete="off"></div>
     <label for="server">云端主持台地址</label>
     <input id="server" required maxlength="95" autocomplete="off" autocapitalize="none" placeholder="例如 vote.example.com 或 xxx.workers.dev">
-    <label for="code">六位入场码</label>
-    <input id="code" required inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="off" placeholder="见手机云端主持台">
+    <label for="code">四位入场码</label>
+    <input id="code" required inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="off" placeholder="见手机云端主持台">
     <button id="submit" type="submit">连接并入场</button>
   </form>
   <p id="status" role="status" aria-live="polite">连接成功后，投票器会记住当前网络与云端地址。</p>
